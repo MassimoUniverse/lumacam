@@ -1,0 +1,7 @@
+/target/
+/.cargo/config.toml
+*.exe
+*.lnk
+__pycache__/
+*.onnx.tmp
+/shot*.png
