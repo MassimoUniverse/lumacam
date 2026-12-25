@@ -4,7 +4,9 @@
 //!   classic  CMD /v3/video/jpg/WxH             кадры: [len LE32][jpeg]
 //!   mjpeg    GET /video                        обычный multipart MJPEG
 //!
-//! В режиме «auto» они пробуются по очереди, рабочий запоминается.
+//!   camo     приложение Camo на телефоне напрямую — протокол в camo.rs
+//!
+//! В режиме «auto» первые три пробуются по очереди, рабочий запоминается.
 
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Map, Value};
@@ -15,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::camo::{self, kind};
 use crate::decode::{self, H264Decoder};
 
 const NO_PTS: u64 = u64::MAX;
@@ -80,8 +83,13 @@ impl Default for Status {
 
 #[derive(Clone, Debug)]
 pub struct ConnCfg {
-    /// wifi | usb
+    /// wifi | usb | camo | camera
     pub transport: String,
+    /// имя камеры компьютера (пусто — Camo) и желаемая частота
+    pub camera: String,
+    pub fps: f32,
+    /// объектив телефона с Camo (пусто — тот, что предложит телефон)
+    pub lens: String,
     pub host: String,
     pub port: u16,
     pub protocol: String,
@@ -95,6 +103,8 @@ pub struct CamState {
     pub info: Map<String, Value>,
     pub version: u64,
     pub cameras: Vec<String>,
+    /// постоянные имена тех же камер (только у Camo)
+    pub camera_ids: Vec<String>,
 }
 
 impl CamState {
@@ -135,7 +145,20 @@ struct Inner {
     good_proto: Mutex<Option<&'static str>>,
     zoom_level: Mutex<f64>,
     rest_ok: Mutex<Option<bool>>,
+    /// Camo: камеры телефона и команды, которые ждут отправки
+    lenses: Mutex<Vec<camo::Lens>>,
+    camo_out: Mutex<Vec<(u8, Value)>>,
     log: Logger,
+}
+
+/// Приём H.264: правка заголовка, цвет из потока, декодер и его задержка.
+struct Avc {
+    dec: H264Decoder,
+    vui: Option<crate::sps::Vui>,
+    frames: Vec<decode::Nv12>,
+    lag_ms: Vec<f32>,
+    empty_out: u32,
+    burst_out: u32,
 }
 
 pub struct Source {
@@ -151,6 +174,7 @@ impl Source {
 
     pub fn connect(&self, cfg: ConnCfg) {
         self.disconnect();
+        let http = matches!(cfg.transport.as_str(), "wifi" | "usb");
         let inner = Arc::new(Inner {
             cfg,
             stop: AtomicBool::new(false),
@@ -166,12 +190,16 @@ impl Source {
             good_proto: Mutex::new(None),
             zoom_level: Mutex::new(1.0),
             rest_ok: Mutex::new(None),
+            lenses: Mutex::new(Vec::new()),
+            camo_out: Mutex::new(Vec::new()),
             log: self.log.clone(),
         });
         *self.cur.lock() = Some(inner.clone());
         let a = inner.clone();
         let _ = std::thread::Builder::new().name("droidcam-source".into()).spawn(move || a.run());
-        let _ = std::thread::Builder::new().name("droidcam-remote".into()).spawn(move || inner.remote_loop());
+        if http {
+            let _ = std::thread::Builder::new().name("droidcam-remote".into()).spawn(move || inner.remote_loop());
+        }
     }
 
     pub fn disconnect(&self) {
@@ -231,9 +259,15 @@ impl Source {
 
     pub fn remote_url(&self) -> String {
         match &*self.cur.lock() {
-            Some(i) if !i.cfg.host.is_empty() => format!("http://{}:{}", i.cfg.host, i.cfg.port),
+            Some(i) if i.cfg.transport == "wifi" && !i.cfg.host.is_empty() => format!("http://{}:{}", i.cfg.host, i.cfg.port),
             _ => String::new(),
         }
+    }
+}
+
+impl Avc {
+    fn new(w: u32, h: u32) -> Result<Self, String> {
+        Ok(Self { dec: H264Decoder::new(w, h)?, vui: None, frames: Vec::new(), lag_ms: Vec::new(), empty_out: 0, burst_out: 0 })
     }
 }
 
@@ -370,6 +404,16 @@ impl Inner {
     }
 
     fn session(&self) -> Result<(), SrcErr> {
+        if self.cfg.transport == "camera" {
+            return self.stream_camera();
+        }
+        if self.cfg.transport == "camo" {
+            let r = self.stream_camo();
+            let mut cam = self.cam.lock();
+            cam.info.clear();
+            cam.version += 1;
+            return r;
+        }
         let good = *self.good_proto.lock();
         let order: Vec<&'static str> = match self.cfg.protocol.as_str() {
             "obs" => vec!["obs"],
@@ -458,6 +502,259 @@ impl Inner {
         self.cond.notify_all();
     }
 
+    // ---- камера этого компьютера: Camo Studio, веб-камера
+    fn stream_camera(&self) -> Result<(), SrcErr> {
+        let cfg = &self.cfg;
+        let mut cam = crate::webcam::Capture::open(&cfg.camera, cfg.size, cfg.fps).map_err(SrcErr::Msg)?;
+        self.log(format!("Камера «{}»: {}×{}, {:.0} к/с, {}", cam.name, cam.size.0, cam.size.1, cam.fps, cam.format));
+        let (name, format) = (cam.name.clone(), cam.format);
+        let mut started = false;
+        let mut quiet = Instant::now();
+        while !self.stopped() {
+            // короткое ожидание, чтобы «Отключиться» срабатывало сразу
+            let Some(f) = cam.next(Duration::from_millis(200)).map_err(SrcErr::Msg)? else {
+                if quiet.elapsed() > Duration::from_secs(6) {
+                    return Err(SrcErr::Msg(if crate::webcam::is_camo(&name) {
+                        "Камера Camo есть, но видео из неё не идёт. Откройте Camo Studio и подключите в ней телефон.".into()
+                    } else {
+                        format!("Камера «{name}» молчит: видео не приходит.")
+                    }));
+                }
+                continue;
+            };
+            quiet = Instant::now();
+            let n = f.data.len();
+            self.publish(f.w, f.h, Some(f.pts), Payload::Nv12 { data: f.data, full_range: f.full_range, bt709: f.bt709 }, n);
+            if !started {
+                started = true;
+                self.streaming("camera", format);
+            }
+        }
+        Err(SrcErr::Stop)
+    }
+
+    /// Пакет H.264 (Annex-B) → кадры в очередь. true — хотя бы один кадр вышел.
+    fn decode_avc(&self, a: &mut Avc, annexb: &[u8], pts: u64, len: usize) -> Result<bool, SrcErr> {
+        let mut published = false;
+        let mut frames = std::mem::take(&mut a.frames);
+        frames.clear();
+        // пометка «кадры по порядку»: без неё декодер Windows держит у себя пять кадров
+        let annexb = match crate::sps::low_delay(annexb) {
+            Some(patched) if std::env::var_os("LUMACAM_RAW_SPS").is_none() => std::borrow::Cow::Owned(patched),
+            _ => std::borrow::Cow::Borrowed(annexb),
+        };
+        // диапазон и цветовую матрицу берём из самого потока: декодер Windows их
+        // сообщает не всегда, а от них зависят контраст и оттенки
+        if let Some(v) = crate::sps::find(&annexb) {
+            if a.vui != Some(v) {
+                self.log(format!(
+                    "Видео с телефона: диапазон {}, матрица {}",
+                    if v.full_range { "полный" } else { "ограниченный" },
+                    match v.matrix {
+                        Some(1) => "BT.709".to_string(),
+                        Some(5) | Some(6) => "BT.601".to_string(),
+                        Some(m) => format!("№{m}"),
+                        None => "не указана".to_string(),
+                    }
+                ));
+            }
+            a.vui = Some(v);
+        }
+        a.dec.decode(&annexb, pts, &mut frames).map_err(SrcErr::Msg)?;
+        // на сколько кадр на выходе декодера отстаёт от только что поданного пакета
+        match frames.len() {
+            0 => a.empty_out += 1,
+            1 => {}
+            _ => a.burst_out += 1,
+        }
+        if a.dec.fed <= 300 {
+            for f in &frames {
+                a.lag_ms.push(pts.saturating_sub(f.pts) as f32 / 1000.0);
+            }
+        }
+        if a.dec.fed == 300 && !a.lag_ms.is_empty() {
+            a.lag_ms.sort_by(|a, b| a.total_cmp(b));
+            self.log(format!(
+                "Декодер H.264: кадр выходит через {:.0} мс после своего пакета (худший {:.0} мс), пакетов без кадра {}, с пачкой {}",
+                a.lag_ms[a.lag_ms.len() / 2],
+                a.lag_ms[a.lag_ms.len() - 1],
+                a.empty_out,
+                a.burst_out
+            ));
+            a.lag_ms = Vec::new();
+        }
+        for f in frames.drain(..) {
+            let p = if f.pts > 0 { f.pts } else { pts };
+            let (full_range, bt709) = match a.vui {
+                Some(v) => (
+                    v.full_range,
+                    match v.matrix {
+                        Some(1) => true,
+                        Some(5) | Some(6) => false,
+                        _ => f.bt709,
+                    },
+                ),
+                None => (f.full_range, f.bt709),
+            };
+            self.publish(f.w, f.h, Some(p), Payload::Nv12 { data: f.data, full_range, bt709 }, len);
+            published = true;
+        }
+        a.frames = frames;
+        Ok(published)
+    }
+
+    // ---- Camo на телефоне, напрямую
+    fn stream_camo(&self) -> Result<(), SrcErr> {
+        let book = camo::Book::load();
+        if book.phones.is_empty() {
+            return Err(SrcErr::Unreachable("Телефон с Camo ещё не подключён. Нажмите «Подключить по QR-коду» на вкладке «Камера».".into()));
+        }
+        let (phone, addr) = loop {
+            if self.stopped() {
+                return Err(SrcErr::Stop);
+            }
+            match camo::find(&book.phones, Duration::from_millis(1000)) {
+                Some(f) => break f,
+                None => self.set_state(State::Connecting, "Жду телефон. Откройте на нём Camo — LumaCam подключится сама."),
+            }
+        };
+        self.set_state(State::Connecting, format!("Нашёлся {}. Подключаюсь…", phone.name));
+        let mut link = camo::Link::open(&phone, addr, &book.my_id).map_err(SrcErr::Msg)?;
+        let r = self.camo_session(&mut link, &phone);
+        if !matches!(r, Err(SrcErr::Unreachable(_))) {
+            link.bye(); // иначе телефон ещё несколько секунд считает камеру занятой
+        }
+        r
+    }
+
+    fn camo_session(&self, link: &mut camo::Link, phone: &camo::Phone) -> Result<(), SrcErr> {
+        let (w, h) = self.cfg.size;
+        let mut avc = Avc::new(w, h).map_err(|e| SrcErr::Msg(format!("Декодер H.264 недоступен: {e}")))?;
+        let (mut informed, mut asked, mut started) = (None::<Instant>, false, false);
+        let mut quiet = Instant::now();
+        self.camo_out.lock().clear();
+        let fps = self.cfg.fps.round().max(1.0) as u32;
+        while !self.stopped() {
+            for (kind, body) in std::mem::take(&mut *self.camo_out.lock()) {
+                link.send(kind, &body).map_err(SrcErr::Msg)?;
+            }
+            // полное описание приходит следом за выбором версии; старым приложениям хватит и первого
+            if !asked && informed.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
+                asked = self.camo_start(link, fps)?;
+            }
+            if quiet.elapsed() > Duration::from_secs(8) {
+                return Err(SrcErr::Msg(if started { "Телефон перестал присылать видео" } else { "Телефон подключился, но видео не идёт. Закройте на нём Camo и откройте снова." }.into()));
+            }
+            let Some(m) = link.next().map_err(|e| {
+                SrcErr::Msg(if informed.is_none() {
+                    format!("{e}. Если Camo занят другой программой (Camo Studio), закройте её; если нет — подключите телефон по QR-коду заново.")
+                } else {
+                    e
+                })
+            })?
+            else {
+                continue;
+            };
+            let json = || serde_json::from_slice::<Value>(&m.data).unwrap_or(Value::Null);
+            match m.kind {
+                kind::VIDEO => {
+                    let Some((pts, annexb)) = camo::video(&m.data) else { continue };
+                    quiet = Instant::now();
+                    if self.decode_avc(&mut avc, &annexb, pts, m.data.len())? && !started {
+                        started = true;
+                        self.streaming("camo", "avc");
+                    }
+                }
+                kind::HELLO_REPLY if json().get("success").and_then(|v| v.as_bool()) != Some(true) => {
+                    return Err(SrcErr::Msg(format!("{} не узнал этот компьютер. Подключите телефон по QR-коду заново.", phone.name)));
+                }
+                kind::INFO => {
+                    informed = Some(Instant::now());
+                    self.camo_info(&json());
+                    link.send(kind::VERSION, &camo::version_message()).map_err(SrcErr::Msg)?;
+                    link.send(kind::READY, &Value::Null).map_err(SrcErr::Msg)?;
+                }
+                kind::INFO_FULL => {
+                    self.camo_info(&json());
+                    if !asked {
+                        asked = self.camo_start(link, fps)?;
+                    }
+                }
+                kind::INFO_CHANGE => self.camo_info(&json()),
+                kind::BYE => return Err(SrcErr::Msg("Camo на телефоне закрыли или свернули".into())),
+                _ => {}
+            }
+        }
+        Err(SrcErr::Stop)
+    }
+
+    /// Батарея и список камер из описания телефона.
+    fn camo_info(&self, info: &Value) {
+        if let Some(b) = camo::battery(info) {
+            self.status.lock().battery = Some(b);
+        }
+        let Some((list, best)) = camo::lenses(info) else { return };
+        let mut cam = self.cam.lock();
+        let ids: Vec<String> = list.iter().map(|l| l.id.clone()).collect();
+        if cam.camera_ids != ids {
+            // выбранный раньше объектив, если он у телефона есть, иначе тот, что предлагает телефон
+            let at = |id: &str| ids.iter().position(|x| x == id);
+            let active = at(&self.cfg.lens).or_else(|| at(&best)).unwrap_or(0);
+            cam.info.insert("active".into(), active.into());
+            cam.info.entry("led_on").or_insert(false.into());
+            cam.cameras = list.iter().map(|l| l.name.clone()).collect();
+            cam.camera_ids = ids;
+            cam.version += 1;
+        }
+        *self.lenses.lock() = list;
+    }
+
+    /// Выбранный объектив и режим, который он умеет.
+    fn camo_mode(&self, index: usize) -> Option<(String, (u32, u32), u32)> {
+        let lenses = self.lenses.lock();
+        let l = lenses.get(index)?;
+        let (size, fps) = camo::choose(l, self.cfg.size, self.cfg.fps.round().max(1.0) as u32);
+        Some((l.id.clone(), size, fps))
+    }
+
+    fn camo_start(&self, link: &mut camo::Link, want_fps: u32) -> Result<bool, SrcErr> {
+        let active = self.cam.lock().num("active").unwrap_or(0.0) as usize;
+        let Some((id, size, fps)) = self.camo_mode(active) else {
+            return Err(SrcErr::Msg("Телефон не прислал список камер".into()));
+        };
+        if size != self.cfg.size || fps != want_fps {
+            self.log(format!("Телефон не предлагает {}×{} и {want_fps} к/с для этого объектива — беру {}×{}, {fps} к/с", self.cfg.size.0, self.cfg.size.1, size.0, size.1));
+        }
+        link.send(kind::START, &camo::start_message(&id, size, fps)).map_err(SrcErr::Msg)?;
+        Ok(true)
+    }
+
+    fn camo_control(&self, action: &str, value: Option<f64>) -> bool {
+        let mut cam = self.cam.lock();
+        let msg = match action {
+            "camera" => {
+                let i = value.unwrap_or(0.0).max(0.0) as usize;
+                let Some((id, size, fps)) = self.camo_mode(i) else { return false };
+                cam.info.insert("active".into(), i.into());
+                cam.info.insert("led_on".into(), false.into());
+                camo::switch_message(&id, size, fps)
+            }
+            "led" => {
+                let i = cam.num("active").unwrap_or(0.0) as usize;
+                if !self.lenses.lock().get(i).is_some_and(|l| l.torch) {
+                    return false;
+                }
+                let on = !cam.flag("led_on");
+                cam.info.insert("led_on".into(), on.into());
+                camo::torch_message(on)
+            }
+            _ => return false,
+        };
+        cam.version += 1;
+        self.camo_out.lock().push((kind::SETTINGS_CHANGE, msg));
+        true
+    }
+
     // ---- протокол OBS-плагина
     fn stream_obs(&self) -> Result<(), SrcErr> {
         let cfg = &self.cfg;
@@ -465,7 +762,7 @@ impl Inner {
         let mut codec = if cfg.codec == "jpg" { "jpg" } else { "avc" };
         let mut decoder = None;
         if codec == "avc" {
-            match H264Decoder::new(w, h) {
+            match Avc::new(w, h) {
                 Ok(d) => decoder = Some(d),
                 Err(e) => {
                     self.log(format!("Декодер H.264 недоступен ({e}) — прошу у телефона MJPEG"));
@@ -485,11 +782,7 @@ impl Inner {
         sock.write_all(req.as_bytes()).map_err(|_| SrcErr::Msg("Соединение с телефоном разорвано".into()))?;
         let mut config: Vec<u8> = Vec::new();
         let mut started = false;
-        let mut frames = Vec::new();
         let mut jpeg_size = (0u32, 0u32);
-        let mut vui: Option<crate::sps::Vui> = None;
-        let mut lag_ms: Vec<f32> = Vec::new();
-        let (mut empty_out, mut burst_out) = (0u32, 0u32);
 
         loop {
             let mut header = [0u8; 12];
@@ -525,69 +818,7 @@ impl Inner {
                         p.extend_from_slice(&payload);
                         p
                     };
-                    frames.clear();
-                    let annexb = decode::to_annexb(&packet);
-                    // пометка «кадры по порядку»: без неё декодер Windows держит у себя пять кадров
-                    let annexb = match crate::sps::low_delay(&annexb) {
-                        Some(patched) if std::env::var_os("LUMACAM_RAW_SPS").is_none() => std::borrow::Cow::Owned(patched),
-                        _ => annexb,
-                    };
-                    // диапазон и цветовую матрицу берём из самого потока: декодер Windows их
-                    // сообщает не всегда, а от них зависят контраст и оттенки
-                    if let Some(v) = crate::sps::find(&annexb) {
-                        if vui != Some(v) {
-                            self.log(format!(
-                                "Видео с телефона: диапазон {}, матрица {}",
-                                if v.full_range { "полный" } else { "ограниченный" },
-                                match v.matrix {
-                                    Some(1) => "BT.709".to_string(),
-                                    Some(5) | Some(6) => "BT.601".to_string(),
-                                    Some(m) => format!("№{m}"),
-                                    None => "не указана".to_string(),
-                                }
-                            ));
-                        }
-                        vui = Some(v);
-                    }
-                    d.decode(&annexb, pts, &mut frames).map_err(SrcErr::Msg)?;
-                    // на сколько кадр на выходе декодера отстаёт от только что поданного пакета
-                    match frames.len() {
-                        0 => empty_out += 1,
-                        1 => {}
-                        _ => burst_out += 1,
-                    }
-                    if d.fed <= 300 {
-                        for f in &frames {
-                            lag_ms.push(pts.saturating_sub(f.pts) as f32 / 1000.0);
-                        }
-                    }
-                    if d.fed == 300 && !lag_ms.is_empty() {
-                        lag_ms.sort_by(|a, b| a.total_cmp(b));
-                        self.log(format!(
-                            "Декодер H.264: кадр выходит через {:.0} мс после своего пакета (худший {:.0} мс), пакетов без кадра {}, с пачкой {}",
-                            lag_ms[lag_ms.len() / 2],
-                            lag_ms[lag_ms.len() - 1],
-                            empty_out,
-                            burst_out
-                        ));
-                        lag_ms = Vec::new();
-                    }
-                    for f in frames.drain(..) {
-                        let p = if f.pts > 0 { f.pts } else { pts };
-                        let (full_range, bt709) = match vui {
-                            Some(v) => (
-                                v.full_range,
-                                match v.matrix {
-                                    Some(1) => true,
-                                    Some(5) | Some(6) => false,
-                                    _ => f.bt709,
-                                },
-                            ),
-                            None => (f.full_range, f.bt709),
-                        };
-                        self.publish(f.w, f.h, Some(p), Payload::Nv12 { data: f.data, full_range, bt709 }, len);
-                        published = true;
-                    }
+                    published = self.decode_avc(d, &decode::to_annexb(&packet), pts, len)?;
                 }
             }
             if published && !started {
@@ -847,8 +1078,11 @@ impl Inner {
             let s = self.status.lock();
             (s.state, s.proto.clone())
         };
-        if state != State::Streaming {
-            return false;
+        if state != State::Streaming || proto == "camera" {
+            return false; // у камеры компьютера пульта нет
+        }
+        if proto == "camo" {
+            return self.camo_control(action, value);
         }
         let cam = self.cam.lock().clone();
         if proto == "classic" && cam.info.is_empty() {

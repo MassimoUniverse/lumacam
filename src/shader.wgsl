@@ -19,6 +19,34 @@ struct U {
 @group(0) @binding(5) var samp: sampler;
 @group(0) @binding(6) var t4: texture_2d<f32>;
 
+// Эффекты лица. Координаты внутри лица — доли выпрямленного квадрата вокруг него.
+struct Face {
+    m: vec4f,      // доли кадра → доли квадрата: матрица
+    o: vec4f,      // сдвиг (x, y), сила 0..1, анфас 0..1
+    inv: vec4f,    // обратная матрица
+    skin: vec4f,   // средний цвет кожи до цветокоррекции; w — сторона квадрата в пикселях
+    eye1: vec4f,   // центр, радиус
+    eye2: vec4f,
+    under1: vec4f, // центр, полуоси
+    under2: vec4f,
+    blush1: vec4f,
+    blush2: vec4f,
+    nose: vec4f,   // центр, радиус
+    jaw1: vec4f,   // точки челюсти попарно
+    jaw2: vec4f,
+    jaw3: vec4f,
+};
+struct Beauty {
+    a: vec4f,     // гладкость, ровный тон, сияние, круги под глазами
+    b: vec4f,     // ярче глаза, белее зубы, помада, румяна
+    c: vec4f,     // овал, больше глаза, тоньше нос, сколько лиц
+    lips: vec4f,
+    blush: vec4f,
+    face: array<Face, 2>,
+};
+@group(0) @binding(7) var<uniform> fx: Beauty;
+@group(0) @binding(8) var tmask: texture_2d<f32>; // маски двух лиц рядом: кожа, губы, глаза, рот
+
 struct VOut {
     @builtin(position) pos: vec4f,
     @location(0) uv: vec2f,
@@ -115,6 +143,22 @@ fn fs_det(in: VOut) -> @location(0) vec4f {
         }
     }
     return vec4f(clamp(col / 16.0, vec3f(0.0), vec3f(1.0)), 1.0);
+}
+
+// Вырезка лица для поиска точек: a = центр квадрата (доли повёрнутого кадра),
+// g и h = его стороны, b = поворот кадра, d — как у базы, e = (ширина, высота цели)
+@fragment
+fn fs_mesh(in: VOut) -> @location(0) vec4f {
+    let px = 0.25 / u.e.xy;
+    var col = vec3f(0.0);
+    for (var j = -1.0; j < 1.5; j += 2.0) {
+        for (var i = -1.0; i < 1.5; i += 2.0) {
+            let t = in.uv + vec2f(i, j) * px - vec2f(0.5);
+            let p = u.a.xy + t.x * u.g.xy + t.y * u.h.xy - vec2f(0.5);
+            col += src_rgb(vec2f(u.b.x * p.x + u.b.y * p.y, u.b.z * p.x + u.b.w * p.y) + vec2f(0.5));
+        }
+    }
+    return vec4f(clamp(col * 0.25, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 
 // ───────────────────────────── 2. размытая копия для «чёткости» ────────────────
@@ -240,39 +284,195 @@ fn smooth_skin(uv: vec2f, c0: vec3f) -> vec3f {
     return acc / wsum;
 }
 
+// ── лицо ──
+fn face_t(f: Face, uv: vec2f) -> vec2f {
+    return vec2f(f.m.x * uv.x + f.m.y * uv.y, f.m.z * uv.x + f.m.w * uv.y) + f.o.xy;
+}
+
+fn bump(d: f32) -> f32 {
+    let q = clamp(1.0 - d * d, 0.0, 1.0);
+    return q * q;
+}
+
+fn spot(t: vec2f, e: vec4f) -> f32 {
+    return 1.0 - smoothstep(0.25, 1.0, length((t - e.xy) / max(e.zw, vec2f(0.004))));
+}
+
+// Откуда взять точку кадра, если лицо сделать стройнее, глаза больше, а нос тоньше.
+fn face_warp(f: Face, uv: vec2f) -> vec2f {
+    let t = face_t(f, uv);
+    if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) {
+        return uv;
+    }
+    let k = f.o.z * f.o.w;
+    var d = vec2f(0.0);
+    if (fx.c.x > 0.005) {
+        let mid = vec2f(f.nose.x, f.nose.y);
+        var pts = array<vec2f, 6>(f.jaw1.xy, f.jaw1.zw, f.jaw2.xy, f.jaw2.zw, f.jaw3.xy, f.jaw3.zw);
+        for (var i = 0; i < 6; i += 1) {
+            let w = bump(length(t - pts[i]) / 0.21);
+            d += normalize(pts[i] - mid + vec2f(0.0001)) * w * 0.021 * fx.c.x;
+        }
+    }
+    if (fx.c.y > 0.005) {
+        d -= (t - f.eye1.xy) * bump(length(t - f.eye1.xy) / f.eye1.z) * 0.20 * fx.c.y;
+        d -= (t - f.eye2.xy) * bump(length(t - f.eye2.xy) / f.eye2.z) * 0.20 * fx.c.y;
+    }
+    if (fx.c.z > 0.005) {
+        let v = t - f.nose.xy;
+        d.x += v.x * bump(length(v * vec2f(1.0, 0.8)) / f.nose.z) * 0.30 * fx.c.z;
+    }
+    d *= k;
+    return uv + vec2f(f.inv.x * d.x + f.inv.y * d.y, f.inv.z * d.x + f.inv.w * d.y);
+}
+
+// Кожа без мелких неровностей: усредняем похожие по цвету точки на трёх кольцах.
+fn even_skin(uv: vec2f, c0: vec3f, side: f32) -> vec3f {
+    let px = 1.0 / u.e.xy;
+    let sigma = 0.045 + 0.05 * fx.a.x;
+    var acc = c0;
+    var wsum = 1.0;
+    for (var k = 0; k < 24; k += 1) {
+        let ring = k / 8;
+        let ang = f32(k) * 0.7854 + f32(ring) * 0.31;
+        let r = side * (0.004 + 0.0075 * f32(ring));
+        let s = textureSampleLevel(t0, samp, uv + vec2f(cos(ang), sin(ang)) * r * px, 0.0).rgb;
+        let d = s - c0;
+        let w = exp(-dot(d, d) / (2.0 * sigma * sigma));
+        acc += s * w;
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
+// Перекрасить в цвет `tint`, сохранив свет и тени.
+fn recolor(c: vec3f, tint: vec3f, dark: f32) -> vec3f {
+    let y = dot(c, LUMA);
+    let ty = max(dot(tint, LUMA), 0.04);
+    let ny = y * mix(1.0, clamp(ty / 0.42, 0.45, 1.15), dark);
+    return clamp(tint * (ny / ty), vec3f(0.0), vec3f(1.0));
+}
+
+struct Skinned {
+    c: vec3f,
+    skin: f32,
+};
+
+fn beautify(i: i32, uv: vec2f, cin: vec3f, c0: vec3f) -> Skinned {
+    var f = fx.face[0];
+    if (i == 1) {
+        f = fx.face[1];
+    }
+    var r: Skinned;
+    r.c = cin;
+    r.skin = 0.0;
+    let t = face_t(f, uv);
+    if (f.o.z < 0.01 || t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) {
+        return r;
+    }
+    // маска соседнего лица начинается сразу за краем — отступаем на полточки
+    let mx = (clamp(t.x, 0.003, 0.997) + f32(i)) * 0.5;
+    let m = textureSampleLevel(tmask, samp, vec2f(mx, t.y), 0.0) * f.o.z;
+    let tone = satur(lut3(f.skin.rgb));
+    let ty = max(dot(tone, LUMA), 0.03);
+    let y0 = dot(c0, LUMA);
+    // волосы, оправа, рука другого цвета — не кожа
+    let dc = (c0 - vec3f(y0)) / max(y0, 0.05) - (tone - vec3f(ty)) / ty;
+    let like = (1.0 - smoothstep(0.22, 0.50, length(dc))) * smoothstep(0.30, 0.52, y0 / ty);
+    let skin = m.r * like;
+    var c = r.c;
+    if (skin > 0.01) {
+        if (fx.a.x > 0.01) {
+            let s = satur(lut3(even_skin(uv, textureSampleLevel(t0, samp, uv, 0.0).rgb, f.skin.w)));
+            r.skin = skin * min(0.92, 0.35 + 0.6 * fx.a.x);
+            c = mix(c, s, r.skin);
+        }
+        if (fx.a.y > 0.01) {
+            // ровный тон: оттенок тянем к среднему, свет и тени оставляем
+            let y = dot(c, LUMA);
+            c = mix(c, tone * (y / ty), skin * fx.a.y * 0.6);
+        }
+        if (fx.a.w > 0.01) {
+            let w = max(spot(t, f.under1), spot(t, f.under2)) * m.r * fx.a.w;
+            let y = dot(c, LUMA);
+            let lift = clamp((ty * 1.04 - y) / ty, 0.0, 0.5);
+            c = mix(c, mix(c, tone * (y / ty), 0.5) * (1.0 + lift * 0.9 + 0.05), w);
+        }
+        if (fx.a.z > 0.01) {
+            let g = skin * fx.a.z;
+            let y = dot(c, LUMA);
+            c = mix(c, vec3f(1.0) - (vec3f(1.0) - c) * (vec3f(1.0) - c * (0.25 + 0.35 * y)), g);
+        }
+        if (fx.b.w > 0.01) {
+            let w = max(spot(t, f.blush1), spot(t, f.blush2)) * skin * fx.b.w;
+            c = mix(c, recolor(c, fx.blush.rgb, 0.25), w * 0.42);
+        }
+    }
+    if (m.g > 0.01 && fx.b.z > 0.01) {
+        c = mix(c, recolor(c, fx.lips.rgb, 0.7), m.g * fx.b.z * 0.75);
+    }
+    if (m.b > 0.01 && fx.b.x > 0.01) {
+        let y = dot(c, LUMA);
+        let g = fx.b.x * m.b;
+        c = mix(c, vec3f(y), g * 0.30 * smoothstep(0.25, 0.55, y)) * (1.0 + g * 0.45 * smoothstep(0.08, 0.45, y));
+    }
+    if (m.a > 0.01 && fx.b.y > 0.01) {
+        let hi = max(c.r, max(c.g, c.b));
+        let sat = (hi - min(c.r, min(c.g, c.b))) / max(hi, 0.01);
+        let y = dot(c, LUMA);
+        // зубы светлее и бледнее языка и дёсен
+        let w = m.a * fx.b.y * smoothstep(0.35, 0.65, y / ty) * (1.0 - smoothstep(0.38, 0.58, sat));
+        c = mix(c, vec3f(y) * vec3f(1.0, 1.0, 1.01) * 1.16, w * 0.75);
+    }
+    r.c = clamp(c, vec3f(0.0), vec3f(1.0));
+    return r;
+}
+
 @fragment
 fn fs_grade(in: VOut) -> @location(0) vec4f {
-    let c0 = graded(in.uv);
+    let faces = i32(fx.c.w + 0.5);
+    var uv = in.uv;
+    if (fx.c.x + fx.c.y + fx.c.z > 0.005) {
+        for (var i = 0; i < faces; i += 1) {
+            uv = face_warp(fx.face[i], uv);
+        }
+    }
+    let c0 = graded(uv);
     var c = c0;
     if (u.b.x > 0.005) {
-        let b = satur(lut3(textureSampleLevel(t2, samp, in.uv, 0.0).rgb));
+        let b = satur(lut3(textureSampleLevel(t2, samp, uv, 0.0).rgb));
         c = c + (c - b) * (u.b.x * 0.7);
     }
     var skin = 0.0;
     if (u.b.z > 0.01) {
-        let face = max(in_face(in.uv, u.f), in_face(in.uv, u.g));
+        let face = max(in_face(uv, u.f), in_face(uv, u.g));
         if (face > 0.01) {
             skin = face * is_skin(c0) * min(0.85, 0.35 + 0.6 * u.b.z);
             if (skin > 0.01) {
-                c = mix(c, smooth_skin(in.uv, c0), skin);
+                c = mix(c, smooth_skin(uv, c0), skin);
             }
         }
     }
+    for (var i = 0; i < faces; i += 1) {
+        let r = beautify(i, uv, c, c0);
+        c = r.c;
+        skin = max(skin, r.skin);
+    }
     if (u.a.z > 0.02) {
         let px = 1.0 / u.e.xy;
-        let n = graded(in.uv + vec2f(px.x, 0.0)) + graded(in.uv - vec2f(px.x, 0.0))
-              + graded(in.uv + vec2f(0.0, px.y)) + graded(in.uv - vec2f(0.0, px.y));
-        let dg = graded(in.uv + px) + graded(in.uv - px)
-               + graded(in.uv + vec2f(px.x, -px.y)) + graded(in.uv + vec2f(-px.x, px.y));
+        let n = graded(uv + vec2f(px.x, 0.0)) + graded(uv - vec2f(px.x, 0.0))
+              + graded(uv + vec2f(0.0, px.y)) + graded(uv - vec2f(0.0, px.y));
+        let dg = graded(uv + px) + graded(uv - px)
+               + graded(uv + vec2f(px.x, -px.y)) + graded(uv + vec2f(-px.x, px.y));
         let blur = (c0 * 4.0 + n * 2.0 + dg) / 16.0;
         c = c + (c0 - blur) * (u.a.z * 1.5) * (1.0 - skin);
     }
     if (u.b.y > 0.5 && u.h.x > 0.5) {
         var bg = u.c.rgb;
         if (u.b.y < 1.5) {
-            bg = satur(lut3(textureSampleLevel(t4, samp, in.uv, 0.0).rgb));
+            bg = satur(lut3(textureSampleLevel(t4, samp, uv, 0.0).rgb));
         }
-        c = mix(bg, c, person(in.uv));
+        c = mix(bg, c, person(uv));
     }
     if (u.a.w > 0.01) {
         let q = in.uv * 2.0 - vec2f(1.0);

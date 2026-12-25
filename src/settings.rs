@@ -29,7 +29,11 @@ pub struct Settings {
     // ---- подключение
     pub host: String,
     pub port: u16,
-    pub transport: String, // wifi | usb
+    pub transport: String, // wifi | usb | camo | camera
+    /// объектив телефона с Camo; пусто — тот, что предложит телефон
+    pub camo_lens: String,
+    /// камера этого компьютера; пусто — Camo
+    pub camera: String,
     pub protocol: String,  // auto | obs | classic | mjpeg
     pub codec: String,     // avc | jpg
     pub resolution: String,
@@ -72,7 +76,21 @@ pub struct Settings {
     pub bg_mode: String, // off | blur | color
     pub bg_blur: i32,
     pub bg_color: String,
+    /// общий выключатель эффектов лица; сами эффекты ниже, 0 — нет
+    pub beauty: bool,
     pub skin_smooth: i32,
+    pub face_tone: i32,
+    pub face_glow: i32,
+    pub face_under_eyes: i32,
+    pub face_eyes: i32,
+    pub face_teeth: i32,
+    pub face_slim: i32,
+    pub face_eye_size: i32,
+    pub face_nose: i32,
+    pub face_lips: i32,
+    pub face_blush: i32,
+    pub face_lips_color: String,
+    pub face_blush_color: String,
     pub show_faces: bool,
 
     // ---- геометрия
@@ -115,6 +133,8 @@ impl Default for Settings {
             host: String::new(),
             port: 4747,
             transport: "wifi".into(),
+            camera: String::new(),
+            camo_lens: String::new(),
             protocol: "auto".into(),
             codec: "avc".into(),
             resolution: "1280x720".into(),
@@ -151,7 +171,20 @@ impl Default for Settings {
             bg_mode: "off".into(),
             bg_blur: 60,
             bg_color: "#101418".into(),
+            beauty: true,
             skin_smooth: 0,
+            face_tone: 0,
+            face_glow: 0,
+            face_under_eyes: 0,
+            face_eyes: 0,
+            face_teeth: 0,
+            face_slim: 0,
+            face_eye_size: 0,
+            face_nose: 0,
+            face_lips: 0,
+            face_blush: 0,
+            face_lips_color: "#c2474f".into(),
+            face_blush_color: "#e0746c".into(),
             show_faces: false,
             rotate: 0,
             mirror: false,
@@ -193,6 +226,16 @@ pub fn parse_size(text: &str) -> Option<(u32, u32)> {
 }
 
 impl Settings {
+    /// Включён ли хоть один эффект лица — тогда нужны точки лица.
+    pub fn beauty_on(&self) -> bool {
+        self.beauty
+            && [
+                self.skin_smooth, self.face_tone, self.face_glow, self.face_under_eyes, self.face_eyes, self.face_teeth,
+                self.face_slim, self.face_eye_size, self.face_nose, self.face_lips, self.face_blush,
+            ]
+            .iter()
+            .any(|v| *v > 0)
+    }
     pub fn src_size(&self) -> (u32, u32) {
         parse_size(&self.resolution).unwrap_or((1280, 720))
     }
@@ -216,47 +259,49 @@ pub const PROFILE_KEYS: &[&str] = &[
     "shadows", "temperature", "tint", "saturation", "vibrance", "sharpen", "denoise",
     "clarity", "vignette", "look", "look_amount", "ae_face_priority", "auto_frame",
     "frame_tightness", "frame_speed", "bg_mode", "bg_blur", "bg_color", "skin_smooth",
+    "beauty", "face_tone", "face_glow", "face_under_eyes", "face_eyes", "face_teeth",
+    "face_slim", "face_eye_size", "face_nose", "face_lips", "face_blush", "face_lips_color", "face_blush_color",
 ];
 
 pub fn builtin_profiles() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         ("Авто", "Сбалансированная картинка для любого света", json!({
-            "skin_smooth": 0,
+            "beauty": true,
             "auto_exposure": true, "ae_strength": 80, "ae_compensation": 0, "auto_contrast": true,
             "auto_wb": true, "awb_strength": 70, "low_light": true, "auto_sharpen": true,
             "sharpen": 20, "exposure": 0, "contrast": 0, "highlights": 0, "shadows": 0,
             "temperature": 0, "tint": 0, "saturation": 0, "vibrance": 0, "denoise": 0,
             "clarity": 0, "vignette": 0, "look": "none", "look_amount": 100})),
         ("Созвон", "Светлое лицо, мягкие тени", json!({
-            "skin_smooth": 25,
+            "beauty": true,
             "auto_exposure": true, "ae_strength": 90, "ae_compensation": 8, "auto_contrast": true,
             "auto_wb": true, "awb_strength": 75, "low_light": true, "auto_sharpen": true,
             "sharpen": 25, "vibrance": 10, "clarity": 0, "look": "none", "exposure": 0,
             "contrast": 4, "saturation": 0, "temperature": 4, "tint": 0, "highlights": -10,
             "shadows": 10, "denoise": 10, "vignette": 0, "look_amount": 100})),
         ("Стрим", "Контрастно и сочно, лёгкая виньетка", json!({
-            "skin_smooth": 15,
+            "beauty": true,
             "auto_exposure": true, "ae_strength": 85, "ae_compensation": 5, "auto_contrast": true,
             "auto_wb": true, "awb_strength": 65, "low_light": true, "auto_sharpen": true,
             "sharpen": 35, "vibrance": 25, "saturation": 5, "contrast": 12, "clarity": 20,
             "look": "none", "exposure": 0, "temperature": 0, "tint": 0, "highlights": -15,
             "shadows": 5, "denoise": 15, "vignette": 12, "look_amount": 100})),
         ("Кино", "Teal & orange, глубокая виньетка", json!({
-            "skin_smooth": 10,
+            "beauty": true,
             "auto_exposure": true, "ae_strength": 70, "ae_compensation": -6, "auto_contrast": true,
             "auto_wb": true, "awb_strength": 55, "low_light": true, "auto_sharpen": true,
             "sharpen": 15, "look": "cinema", "look_amount": 100, "vignette": 30, "contrast": 8,
             "saturation": -5, "vibrance": 5, "clarity": 10, "exposure": 0, "temperature": 0,
             "tint": 0, "highlights": -20, "shadows": 0, "denoise": 10})),
         ("Тёмная комната", "Вытягивает тени и давит шум", json!({
-            "skin_smooth": 20,
+            "beauty": true,
             "auto_exposure": true, "ae_strength": 100, "ae_compensation": 15, "auto_contrast": true,
             "auto_wb": true, "awb_strength": 60, "low_light": true, "auto_sharpen": false,
             "sharpen": 10, "denoise": 55, "shadows": 30, "highlights": -10, "contrast": 0,
             "vibrance": 10, "saturation": 0, "clarity": 0, "look": "none", "exposure": 0,
             "temperature": 0, "tint": 0, "vignette": 0, "look_amount": 100})),
         ("Без обработки", "Картинка как с телефона", json!({
-            "skin_smooth": 0,
+            "beauty": false,
             "auto_exposure": false, "auto_contrast": false, "auto_wb": false, "low_light": false,
             "auto_sharpen": false, "sharpen": 0, "exposure": 0, "contrast": 0, "highlights": 0,
             "shadows": 0, "temperature": 0, "tint": 0, "saturation": 0, "vibrance": 0,

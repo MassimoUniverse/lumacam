@@ -9,6 +9,7 @@ use crate::auto::LOOKS;
 use crate::droidcam::{CamState, State, Status};
 use crate::engine::{Stats, ToastKind};
 use crate::settings::Settings;
+use crate::webcam::Camo;
 
 pub const SIDE_W: f32 = 424.0;
 
@@ -192,6 +193,7 @@ impl App {
         if !stats.vision_error.is_empty() {
             notice(ui, DANGER, icon::WARNING_CIRCLE, &stats.vision_error);
         }
+        self.face_card(ui, live, stats);
         let s = &mut self.s;
         let seen = stats.faces.len();
         card(ui, icon::FRAME_CORNERS, "Авто-кадр", |ui| {
@@ -236,34 +238,142 @@ impl App {
             }
         });
 
-        card(ui, icon::SPARKLE, "Лицо", |ui| {
-            slider_i(ui, "Сглаживание кожи", &mut s.skin_smooth, 0, 100, 0, "Убирает мелкие неровности, глаза и губы остаются резкими");
+        card(ui, icon::SCAN, "Поиск лица", |ui| {
             toggle_row(ui, "Лицо важнее фона", "Авто-свет подбирает яркость по лицу, а не по всей картинке", &mut s.ae_face_priority);
             toggle_row(ui, "Показывать рамку лица", "Только в этом окне — чтобы видеть, что нашла автоматика", &mut s.show_faces);
-            if live && (s.auto_frame || s.skin_smooth > 0 || s.show_faces || s.ae_face_priority || s.smart_af) {
+            if live && (s.auto_frame || s.beauty_on() || s.show_faces || s.ae_face_priority || s.smart_af) {
                 hint(ui, &format!("Поиск лица: {:.0} мс на кадр, 11 раз в секунду.{}", stats.face_ms, if s.bg_mode != "off" { format!(" Силуэт: {:.0} мс.", stats.mask_ms) } else { String::new() }));
             }
         });
     }
 
+    /// Эффекты лица: готовые наборы, под ними — отдельные ползунки.
+    fn face_card(&mut self, ui: &mut Ui, live: bool, stats: &Stats) {
+        let s = &mut self.s;
+        card(ui, icon::SPARKLE, "Лицо", |ui| {
+            toggle_row(ui, "Эффекты для лица", "Видны везде: в OBS, на созвонах и в записи", &mut s.beauty);
+            if !s.beauty {
+                return;
+            }
+            if !stats.mesh.1.is_empty() {
+                notice(ui, DANGER, icon::WARNING_CIRCLE, &stats.mesh.1);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for p in FACE_PRESETS {
+                    if chip(ui, p.name, p.matches(s)).on_hover_text(p.about).clicked() {
+                        p.apply(s);
+                    }
+                }
+            });
+            let group = |ui: &mut Ui, title: &str, open: bool, add: &mut dyn FnMut(&mut Ui)| {
+                egui::CollapsingHeader::new(RichText::new(title).size(13.0).color(TEXT_DIM)).id_salt(title).default_open(open).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    add(ui);
+                });
+            };
+            group(ui, "Кожа", true, &mut |ui| {
+                slider_i(ui, "Гладкость", &mut s.skin_smooth, 0, 100, 0, "Убирает мелкие неровности; глаза, брови и губы остаются резкими");
+                slider_i(ui, "Ровный тон", &mut s.face_tone, 0, 100, 0, "Убирает покраснения и пятна");
+                slider_i(ui, "Круги под глазами", &mut s.face_under_eyes, 0, 100, 0, "Осветляет тени под глазами");
+                slider_i(ui, "Сияние", &mut s.face_glow, 0, 100, 0, "Мягко подсвечивает кожу");
+            });
+            group(ui, "Глаза и улыбка", false, &mut |ui| {
+                slider_i(ui, "Выразительный взгляд", &mut s.face_eyes, 0, 100, 0, "Глаза ярче, белки чище");
+                slider_i(ui, "Белые зубы", &mut s.face_teeth, 0, 100, 0, "Работает, когда рот приоткрыт");
+            });
+            group(ui, "Макияж", false, &mut |ui| {
+                slider_i(ui, "Помада", &mut s.face_lips, 0, 100, 0, "");
+                if s.face_lips > 0 {
+                    colors(ui, &mut s.face_lips_color, LIP_COLORS);
+                }
+                slider_i(ui, "Румяна", &mut s.face_blush, 0, 100, 0, "");
+                if s.face_blush > 0 {
+                    colors(ui, &mut s.face_blush_color, BLUSH_COLORS);
+                }
+            });
+            group(ui, "Форма лица", false, &mut |ui| {
+                slider_i(ui, "Тоньше овал", &mut s.face_slim, 0, 100, 0, "Подтягивает щёки и челюсть. Фон рядом с лицом чуть сдвигается");
+                slider_i(ui, "Больше глаза", &mut s.face_eye_size, 0, 100, 0, "");
+                slider_i(ui, "Тоньше нос", &mut s.face_nose, 0, 100, 0, "");
+                hint(ui, "В профиль форма не меняется, чтобы лицо не искажалось.");
+            });
+            if live && s.beauty_on() {
+                if stats.faces.is_empty() {
+                    status(ui, TEXT_FAINT, "Лица не видно — эффекты ждут");
+                } else {
+                    hint(ui, &format!("Точки лица: {:.0} мс, 30 раз в секунду. Работает для двух лиц сразу; нагрузка — около половины ядра процессора.", stats.mesh.0));
+                }
+            }
+        });
+    }
+
     // ───────────────────────────────────────────────────────────── Камера
+    /// Выбор камеры компьютера: Camo первой, с подсказкой, если она не готова.
+    fn camera_picker(&mut self, ui: &mut Ui) {
+        self.poll_cameras();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        let Some((list, camo)) = self.cams.clone() else {
+            hint(ui, "Смотрю, какие камеры есть на компьютере…");
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if camo != Camo::Ready && chip(ui, "Camo", self.s.camera.is_empty()).clicked() {
+                self.s.camera.clear();
+            }
+            for d in &list {
+                let is_camo = crate::webcam::is_camo(&d.name);
+                let on = self.s.camera == d.name || (is_camo && self.s.camera.is_empty());
+                if chip(ui, &d.name, on).clicked() {
+                    self.s.camera = if is_camo { String::new() } else { d.name.clone() };
+                }
+            }
+        });
+        if !self.s.camera.is_empty() {
+            return;
+        }
+        match camo {
+            Camo::Ready => hint(ui, "LumaCam берёт картинку, которую показывает Camo Studio. Чтобы обойтись без неё, выберите выше «Camo»."),
+            Camo::Closed => notice(ui, ACCENT, icon::INFO, "Camo Studio закрыта. Откройте её и подключите телефон — камера появится сама."),
+            Camo::Missing => {
+                hint(ui, "Нужны две программы: Camo Studio на компьютере и Camo на телефоне. Без них здесь можно выбрать любую другую камеру.");
+                if Btn::new("Сайт Camo", Kind::Secondary).show(ui).clicked() {
+                    crate::webcam::open_camo_site();
+                }
+            }
+        }
+    }
+
     fn tab_camera(&mut self, ui: &mut Ui, st: &Status, cam: &CamState) {
         let mut do_connect = false;
         let mut do_disconnect = false;
         let mut do_find = false;
+        let mut do_pair = false;
         let mut pick: Option<(String, u16)> = None;
         let searching = self.discover_rx.is_some();
         card(ui, icon::WIFI_HIGH, "Подключение", |ui| {
             match st.state {
-                State::Streaming => status(ui, OK, &format!("В эфире: {}×{}, {}", st.size.0, st.size.1, if st.codec == "avc" { "H.264" } else { "MJPEG" })),
+                State::Streaming => status(ui, OK, &format!("В эфире: {}×{}, {}", st.size.0, st.size.1, match st.codec.as_str() { "avc" => "H.264", "jpg" => "MJPEG", c => c })),
                 State::Connecting => status(ui, ACCENT, if st.message.is_empty() { "Подключение…" } else { &st.message }),
                 State::Error => notice(ui, DANGER, icon::WARNING_CIRCLE, &st.message),
                 State::Idle => status(ui, TEXT_FAINT, "Не подключено"),
             }
-            let opts = [Seg::new("wifi".to_string(), "Wi-Fi"), Seg::new("usb".to_string(), "USB-кабель")];
+            let opts = [
+                Seg::new("wifi".to_string(), "Wi-Fi"),
+                Seg::new("usb".to_string(), "USB"),
+                Seg::new("camo".to_string(), "Camo"),
+                Seg::new("camera".to_string(), "Камеры ПК"),
+            ];
             segmented(ui, &mut self.s.transport, &opts, true);
             let usb = self.s.transport == "usb";
-            if usb {
+            let local = self.s.transport == "camera";
+            let camo = self.s.transport == "camo";
+            if camo {
+                self.camo_phones(ui);
+            } else if local {
+                self.camera_picker(ui);
+            } else if usb {
                 hint(ui, "По кабелю картинка стабильнее и без задержек сети. Нужна служба Apple: iTunes или приложение «Устройства Apple». На телефоне нажмите «Доверять этому компьютеру».");
             } else {
                 ui.horizontal(|ui| {
@@ -285,8 +395,25 @@ impl App {
                     if Btn::new("Отключиться", Kind::Danger).min_width(w).show(ui).clicked() {
                         do_disconnect = true;
                     }
+                } else if camo && !self.can_connect() {
+                    if Btn::new("Подключить по QR-коду", Kind::Primary).min_width(ui.available_width()).show(ui).clicked() {
+                        do_pair = true;
+                    }
+                    return;
                 } else if Btn::new("Подключиться", Kind::Primary).min_width(w).show(ui).clicked() {
                     do_connect = true;
+                }
+                if camo {
+                    if Btn::new("Новый телефон", Kind::Secondary).min_width(w).tip("Показать QR-код для ещё одного телефона с Camo").show(ui).clicked() {
+                        do_pair = true;
+                    }
+                    return;
+                }
+                if local {
+                    if Btn::new("Открыть Camo Studio", Kind::Secondary).min_width(w).show(ui).clicked() {
+                        crate::webcam::open_camo_studio();
+                    }
+                    return;
                 }
                 ui.add_enabled_ui(!searching && !usb, |ui| {
                     let label = if searching { "Ищу…".to_string() } else { format!("{}  Найти телефон", icon::MAGNIFYING_GLASS) };
@@ -295,7 +422,7 @@ impl App {
                     }
                 });
             });
-            if let Some(list) = &self.found {
+            if let Some(list) = self.found.as_ref().filter(|_| !local && !camo) {
                 if list.is_empty() {
                     hint(ui, "В сети телефон не нашёлся. Проверьте, что DroidCam открыт и телефон подключён к тому же Wi-Fi.");
                 } else {
@@ -312,6 +439,7 @@ impl App {
             }
             egui::CollapsingHeader::new(RichText::new("Дополнительно").size(13.0).color(TEXT_DIM)).id_salt("conn-adv").show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
+                if !local && !camo {
                 field_row(ui, "Кодек", |ui| {
                     let opts = [Seg::new("avc".to_string(), "H.264"), Seg::new("jpg".to_string(), "MJPEG")];
                     segmented(ui, &mut self.s.codec, &opts, false);
@@ -326,6 +454,7 @@ impl App {
                     ];
                     segmented(ui, &mut self.s.protocol, &opts, false);
                 });
+                }
                 toggle_row(ui, "Переподключаться при обрыве", "", &mut self.s.auto_reconnect);
                 toggle_row(ui, "Подключаться при запуске", "", &mut self.s.connect_on_start);
             });
@@ -349,6 +478,12 @@ impl App {
         if do_find {
             self.start_discovery();
         }
+        if do_pair {
+            // пока показан код, прежнее подключение не должно занимать телефон
+            self.engine.disconnect();
+            self.reconnect_at = None;
+            self.open_camo_pairing(ui.ctx());
+        }
 
         // ---- пульт камеры телефона
         let live = st.state == State::Streaming;
@@ -358,13 +493,34 @@ impl App {
         let ev = self.phone_value("evValue", cam.num("evValue").unwrap_or(0.0));
         let mf = self.phone_value("mfValue", cam.num("mfValue").unwrap_or(0.5));
         let wb = self.phone_value("wbValue", cam.num("wbValue").unwrap_or(4500.0));
-        card(ui, icon::DEVICE_MOBILE, "Камера телефона", |ui| {
+        card(ui, icon::DEVICE_MOBILE, if self.s.transport == "camera" { "Управление камерой" } else { "Камера телефона" }, |ui| {
+            if self.s.transport == "camera" {
+                hint(ui, "Объектив, зум и фокус настраиваются в самой Camo Studio или в программе камеры.");
+                return;
+            }
             if !live {
                 hint(ui, "Управление объективом, зумом и фокусом телефона появится после подключения.");
                 return;
             }
             if !has_remote {
                 hint(ui, "Эта версия DroidCam не отдаёт состояние камеры. Доступны только автофокус и фонарик — кнопки под картинкой.");
+                return;
+            }
+            if self.s.transport == "camo" {
+                let active = cam.num("active").unwrap_or(0.0) as usize;
+                ui.label(RichText::new("Объектив").size(13.0).color(TEXT_DIM));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for (i, name) in cam.cameras.iter().enumerate() {
+                        if chip(ui, name, i == active).clicked() && i != active {
+                            if let Some(id) = cam.camera_ids.get(i) {
+                                self.s.camo_lens = id.clone();
+                            }
+                            actions.push(("", "camera", Some(i as f64)));
+                        }
+                    }
+                });
+                hint(ui, "Фокус и экспозицию телефон подстраивает сам. Свет, цвет и образы настраиваются на вкладке «Картинка».");
                 return;
             }
             if cam.cameras.len() > 1 {
@@ -726,4 +882,57 @@ impl App {
             }
         });
     }
+}
+
+// ───────────────────────────────────────────────────────────── наборы для лица
+struct FacePreset {
+    name: &'static str,
+    about: &'static str,
+    /// гладкость, тон, сияние, круги, глаза, зубы, овал, размер глаз, нос, помада, румяна
+    v: [i32; 11],
+    lips: &'static str,
+}
+
+const FACE_PRESETS: &[FacePreset] = &[
+    FacePreset { name: "Без эффектов", about: "Лицо как есть", v: [0; 11], lips: "" },
+    FacePreset { name: "Естественно", about: "Чуть ровнее кожа и свежее взгляд", v: [35, 25, 10, 35, 15, 15, 0, 0, 0, 0, 0], lips: "" },
+    FacePreset { name: "Гладкая кожа", about: "Заметно ровная кожа без макияжа", v: [70, 50, 20, 55, 20, 20, 0, 0, 0, 0, 0], lips: "" },
+    FacePreset { name: "Лёгкий макияж", about: "Нежная помада и румяна", v: [50, 40, 15, 50, 25, 25, 10, 10, 0, 40, 35], lips: "#c86b72" },
+    FacePreset { name: "Вечерний", about: "Яркие губы и выразительные глаза", v: [60, 45, 20, 55, 40, 30, 18, 18, 12, 70, 45], lips: "#a81e30" },
+];
+
+const LIP_COLORS: &[(&str, &str)] =
+    &[("Коралл", "#d9655b"), ("Роза", "#c86b72"), ("Ягода", "#c2474f"), ("Красный", "#a81e30"), ("Вино", "#7a2438"), ("Нюд", "#b57a6a")];
+const BLUSH_COLORS: &[(&str, &str)] = &[("Персик", "#e58f6c"), ("Коралл", "#e0746c"), ("Розовый", "#dd7f93"), ("Терракота", "#c26a4e")];
+
+impl FacePreset {
+    fn fields(s: &mut Settings) -> [&mut i32; 11] {
+        [
+            &mut s.skin_smooth, &mut s.face_tone, &mut s.face_glow, &mut s.face_under_eyes, &mut s.face_eyes, &mut s.face_teeth,
+            &mut s.face_slim, &mut s.face_eye_size, &mut s.face_nose, &mut s.face_lips, &mut s.face_blush,
+        ]
+    }
+    fn matches(&self, s: &mut Settings) -> bool {
+        let same = Self::fields(s).iter().zip(self.v).all(|(a, b)| **a == b);
+        same && (self.lips.is_empty() || s.face_lips_color.eq_ignore_ascii_case(self.lips))
+    }
+    fn apply(&self, s: &mut Settings) {
+        for (a, b) in Self::fields(s).into_iter().zip(self.v) {
+            *a = b;
+        }
+        if !self.lips.is_empty() {
+            s.face_lips_color = self.lips.into();
+        }
+    }
+}
+
+fn colors(ui: &mut Ui, value: &mut String, list: &[(&str, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (name, hex) in list {
+            if swatch(ui, hex, value.eq_ignore_ascii_case(hex), name).clicked() {
+                *value = hex.to_string();
+            }
+        }
+    });
 }

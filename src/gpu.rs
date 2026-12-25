@@ -9,6 +9,7 @@ pub const STAT_H: u32 = 108;
 pub const FOCUS_W: u32 = 512;
 pub const FOCUS_H: u32 = 256;
 pub const SEG_SIZE: u32 = 192;
+pub const MESH: u32 = crate::mesh::SIDE as u32;
 
 const RGBA: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const R8: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -113,10 +114,56 @@ pub struct FrameParams {
     pub skin: f32,
     /// до двух лиц в долях выходного кадра (x, y, w, h); w = 0 — лица нет
     pub faces: [[f32; 4]; 2],
+    /// эффекты лица; None — выключены или лица нет
+    pub beauty: Option<Beauty>,
+    /// вырезка лица для поиска точек
+    pub mesh: Option<MeshCrop>,
     pub compare: bool,
     pub peaking: bool,
     pub zebra: bool,
     pub time: f32,
+}
+
+/// Вырезка MESH×MESH: центр и стороны квадрата в долях повёрнутого кадра телефона.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshCrop {
+    pub c: [f32; 2],
+    pub ax: [f32; 2],
+    pub ay: [f32; 2],
+}
+
+/// Как структура Face в шейдере.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FaceUniform {
+    pub m: [f32; 4],
+    pub o: [f32; 4],
+    pub inv: [f32; 4],
+    pub skin: [f32; 4],
+    pub eyes: [[f32; 4]; 2],
+    pub under: [[f32; 4]; 2],
+    pub blush: [[f32; 4]; 2],
+    pub nose: [f32; 4],
+    pub jaw: [[f32; 4]; 3],
+}
+
+/// Как структура Beauty в шейдере.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BeautyUniform {
+    pub a: [f32; 4],
+    pub b: [f32; 4],
+    pub c: [f32; 4],
+    pub lips: [f32; 4],
+    pub blush: [f32; 4],
+    pub face: [FaceUniform; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct Beauty {
+    pub u: BeautyUniform,
+    /// маски лиц MESH×MESH RGBA и их номера: одинаковый номер — маска уже на видеокарте
+    pub masks: [Option<(u64, std::sync::Arc<Vec<u8>>)>; 2],
 }
 
 pub struct Stats {
@@ -139,6 +186,8 @@ pub struct FrameOut {
     pub det: Option<(u32, u32, Vec<u8>)>,
     /// копия готового кадра 192×192 (RGBA) — для поиска силуэта
     pub seg: Option<Vec<u8>>,
+    /// вырезка лица (RGBA) — для поиска точек
+    pub mesh: Option<Vec<u8>>,
     pub gpu_ms: f32,
 }
 
@@ -212,6 +261,13 @@ pub struct Gpu {
     outs: Option<OutSet>,
     nv12: [Option<Nv12Target>; 2],
     pv: Option<PreviewTarget>,
+    p_mesh: Pass,
+    mesh: Tex,
+    mesh_buf: wgpu::Buffer,
+    fx_buf: wgpu::Buffer,
+    fx_mask: Tex,
+    fx_seq: [u64; 2],
+    fx_on: bool,
     p_det: Pass,
     det: Option<PreviewTarget>,
     seg: Tex,
@@ -266,6 +322,13 @@ impl Gpu {
                     count: None,
                 },
                 tex_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                tex_entry(8),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -330,6 +393,18 @@ impl Gpu {
         let seg = make_tex(&device, SEG_SIZE, SEG_SIZE, RGBA, true);
         let mask = make_tex(&device, SEG_SIZE, SEG_SIZE, R8, false);
         let g = Self {
+            p_mesh: pass("fs_mesh", RGBA),
+            mesh: make_tex(&device, MESH, MESH, RGBA, true),
+            mesh_buf: rb((MESH * MESH * 4) as u64),
+            fx_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("beauty"),
+                size: std::mem::size_of::<BeautyUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            fx_mask: make_tex(&device, MESH * 2, MESH, RGBA, false),
+            fx_seq: [0; 2],
+            fx_on: false,
             p_det: pass("fs_det", RGBA),
             det: None,
             seg_buf: rb((SEG_SIZE * SEG_SIZE * 4) as u64),
@@ -413,6 +488,8 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t[3]) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(t[4]) },
+                wgpu::BindGroupEntry { binding: 7, resource: self.fx_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.fx_mask.view) },
             ],
         })
     }
@@ -541,6 +618,35 @@ impl Gpu {
         if let Some((dw, dh)) = p.det {
             self.ensure_det(dw, dh);
         }
+        match &p.beauty {
+            Some(b) => {
+                for (i, m) in b.masks.iter().enumerate() {
+                    if let Some((seq, px)) = m {
+                        if self.fx_seq[i] != *seq && px.len() == (MESH * MESH * 4) as usize {
+                            self.fx_seq[i] = *seq;
+                            self.queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &self.fx_mask.tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d { x: MESH * i as u32, y: 0, z: 0 },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                px,
+                                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(MESH * 4), rows_per_image: Some(MESH) },
+                                wgpu::Extent3d { width: MESH, height: MESH, depth_or_array_layers: 1 },
+                            );
+                        }
+                    }
+                }
+                self.queue.write_buffer(&self.fx_buf, 0, bytemuck::bytes_of(&b.u));
+                self.fx_on = true;
+            }
+            None if self.fx_on => {
+                self.queue.write_buffer(&self.fx_buf, 0, bytemuck::bytes_of(&BeautyUniform::default()));
+                self.fx_on = false;
+            }
+            None => {}
+        }
         let z = [0.0f32; 4];
         let (cur, prev, have_prev) = {
             let o = self.outs.as_mut().unwrap();
@@ -590,6 +696,21 @@ impl Gpu {
             self.uniform(
                 &self.p_det.ubuf,
                 [[0.0, 0.0, 1.0, 1.0], p.rot, [0.0, 0.0, 1.0, 1.0], [f(src.rgba), f(full), f(bt709), 0.0], [dw as f32, dh as f32, src.w as f32, src.h as f32], z, z, z],
+            );
+        }
+        if let Some(m) = &p.mesh {
+            self.uniform(
+                &self.p_mesh.ubuf,
+                [
+                    [m.c[0], m.c[1], 0.0, 0.0],
+                    p.rot,
+                    z,
+                    [f(src.rgba), f(full), f(bt709), 0.0],
+                    [MESH as f32, MESH as f32, 0.0, 0.0],
+                    z,
+                    [m.ax[0], m.ax[1], 0.0, 0.0],
+                    [m.ay[0], m.ay[1], 0.0, 0.0],
+                ],
             );
         }
         if p.seg {
@@ -666,6 +787,11 @@ impl Gpu {
             run(&mut enc, &self.p_det.pipeline, &bg, &t.tex.view);
             copy_out(&mut enc, &t.tex, &t.buf, align256(t.tex.w * 4));
         }
+        if p.mesh.is_some() {
+            let bg = self.bind(&self.p_mesh.ubuf, [&src.a.view, if src.rgba { d } else { &src.b.view }, d, d, d]);
+            run(&mut enc, &self.p_mesh.pipeline, &bg, &self.mesh.view);
+            copy_out(&mut enc, &self.mesh, &self.mesh_buf, MESH * 4);
+        }
         if p.seg {
             let bg = self.bind(&self.seg_ubuf, [base, d, d, d, d]);
             run(&mut enc, &self.p_stat.pipeline, &bg, &self.seg.view);
@@ -705,6 +831,9 @@ impl Gpu {
         }
         if p.det.is_some() {
             pending.push(&self.det.as_ref().unwrap().buf);
+        }
+        if p.mesh.is_some() {
+            pending.push(&self.mesh_buf);
         }
         if p.seg {
             pending.push(&self.seg_buf);
@@ -775,6 +904,10 @@ impl Gpu {
             drop(view);
             t.buf.unmap();
             res.det = Some((t.tex.w, t.tex.h, v));
+        }
+        if p.mesh.is_some() {
+            res.mesh = Some(self.mesh_buf.slice(..).get_mapped_range().to_vec());
+            self.mesh_buf.unmap();
         }
         if p.seg {
             res.seg = Some(self.seg_buf.slice(..).get_mapped_range().to_vec());
@@ -880,6 +1013,8 @@ pub fn burn(seconds: f64) {
         bg_color: [0.0; 3],
         skin: 0.0,
         faces: [[0.0; 4]; 2],
+        beauty: None,
+        mesh: None,
         compare: false,
         peaking: false,
         zebra: false,
@@ -959,6 +1094,8 @@ mod tests {
             bg_color: [0.0; 3],
             skin: 0.0,
             faces: [[0.0; 4]; 2],
+        beauty: None,
+        mesh: None,
             compare: false,
             peaking: false,
             zebra: false,

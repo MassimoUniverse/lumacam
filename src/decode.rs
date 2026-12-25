@@ -28,15 +28,91 @@ pub fn com_init() {
     MF.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() });
 }
 
-pub struct H264Decoder {
-    mft: IMFTransform,
-    provides_samples: bool,
-    out_size: u32,
+/// Как кадр NV12 лежит в памяти: шаг строки, поля по краям, диапазон и цветовая матрица.
+#[derive(Clone, Debug)]
+pub struct Layout {
     coded: (u32, u32),
     stride: u32,
     crop: (u32, u32, u32, u32), // x, y, w, h
     full_range: bool,
     bt709: bool,
+}
+
+impl Layout {
+    pub fn of(ty: &IMFMediaType) -> Self {
+        unsafe {
+            let size = ty.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+            let coded = ((size >> 32) as u32, size as u32);
+            let stride = ty
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .ok()
+                .map(|s| (s as i32).unsigned_abs())
+                .filter(|s| *s >= coded.0)
+                .unwrap_or(coded.0);
+            let mut crop = (0, 0, coded.0, coded.1);
+            let mut blob = [0u8; 16]; // MFVideoArea: OffsetX{fract u16, value i16}, OffsetY, SIZE{cx, cy}
+            if ty.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, None).is_ok() {
+                let ox = i16::from_le_bytes([blob[2], blob[3]]).max(0) as u32;
+                let oy = i16::from_le_bytes([blob[6], blob[7]]).max(0) as u32;
+                let cx = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]).max(0) as u32;
+                let cy = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]).max(0) as u32;
+                if cx >= 16 && cy >= 16 && ox + cx <= coded.0 && oy + cy <= coded.1 {
+                    crop = (ox & !1, oy & !1, cx & !1, cy & !1);
+                }
+            }
+            let full_range = ty.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).map(|r| r == MFNominalRange_0_255.0 as u32).unwrap_or(false);
+            let bt709 = match ty.GetUINT32(&MF_MT_YUV_MATRIX) {
+                Ok(m) if m == MFVideoTransferMatrix_BT709.0 as u32 => true,
+                Ok(m) if m == MFVideoTransferMatrix_BT601.0 as u32 => false,
+                _ => crop.3 >= 720,
+            };
+            Self { coded, stride, crop, full_range, bt709 }
+        }
+    }
+
+    pub unsafe fn extract(&self, sample: &IMFSample) -> Option<Nv12> {
+        let pts = sample.GetSampleTime().unwrap_or(0).max(0) as u64 / 10;
+        let buf = sample.ConvertToContiguousBuffer().ok()?;
+        let mut p = std::ptr::null_mut();
+        let mut len = 0u32;
+        buf.Lock(&mut p, None, Some(&mut len)).ok()?;
+        let src = std::slice::from_raw_parts(p, len as usize);
+        let stride = self.stride as usize;
+        let mut coded_h = self.coded.1 as usize;
+        if stride * coded_h * 3 / 2 > src.len() {
+            coded_h = src.len() * 2 / 3 / stride; // буфер короче заявленного — считаем по факту
+        }
+        let (cx, cy, cw, ch) = (self.crop.0 as usize, self.crop.1 as usize, self.crop.2 as usize, self.crop.3 as usize);
+        let res = if cw + cx <= stride && cy + ch <= coded_h && ch >= 2 {
+            let mut data = Vec::with_capacity(cw * ch * 3 / 2);
+            if cw == stride && cx == 0 {
+                data.extend_from_slice(&src[cy * stride..(cy + ch) * stride]);
+                let uv0 = stride * coded_h + (cy / 2) * stride;
+                data.extend_from_slice(&src[uv0..uv0 + (ch / 2) * stride]);
+            } else {
+                for row in 0..ch {
+                    let o = (cy + row) * stride + cx;
+                    data.extend_from_slice(&src[o..o + cw]);
+                }
+                for row in 0..ch / 2 {
+                    let o = stride * coded_h + (cy / 2 + row) * stride + cx;
+                    data.extend_from_slice(&src[o..o + cw]);
+                }
+            }
+            Some(Nv12 { w: cw as u32, h: ch as u32, data, pts, full_range: self.full_range, bt709: self.bt709 })
+        } else {
+            None
+        };
+        let _ = buf.Unlock();
+        res
+    }
+}
+
+pub struct H264Decoder {
+    mft: IMFTransform,
+    provides_samples: bool,
+    out_size: u32,
+    layout: Layout,
     pub errors: u32,
     /// сколько пакетов скормлено и сколько кадров получено — разница показывает, держит ли декодер кадры
     pub fed: u64,
@@ -75,11 +151,7 @@ impl H264Decoder {
                 mft,
                 provides_samples: false,
                 out_size: 0,
-                coded: (w, h),
-                stride: w,
-                crop: (0, 0, w, h),
-                full_range: false,
-                bt709: h >= 720,
+                layout: Layout { coded: (w, h), stride: w, crop: (0, 0, w, h), full_range: false, bt709: h >= 720 },
                 errors: 0,
                 fed: 0,
                 got: 0,
@@ -105,34 +177,7 @@ impl H264Decoder {
             i += 1;
         };
         self.mft.SetOutputType(0, &ty, 0).map_err(err)?;
-        if let Ok(size) = ty.GetUINT64(&MF_MT_FRAME_SIZE) {
-            self.coded = ((size >> 32) as u32, size as u32);
-        }
-        self.stride = ty
-            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-            .ok()
-            .map(|s| (s as i32).unsigned_abs())
-            .filter(|s| *s >= self.coded.0)
-            .unwrap_or(self.coded.0);
-        self.crop = (0, 0, self.coded.0, self.coded.1);
-        let mut blob = [0u8; 16]; // MFVideoArea: OffsetX{fract u16, value i16}, OffsetY, SIZE{cx, cy}
-        if ty.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, None).is_ok() {
-            let ox = i16::from_le_bytes([blob[2], blob[3]]).max(0) as u32;
-            let oy = i16::from_le_bytes([blob[6], blob[7]]).max(0) as u32;
-            let cx = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]).max(0) as u32;
-            let cy = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]).max(0) as u32;
-            if cx >= 16 && cy >= 16 && ox + cx <= self.coded.0 && oy + cy <= self.coded.1 {
-                self.crop = (ox & !1, oy & !1, cx & !1, cy & !1);
-            }
-        }
-        if let Ok(r) = ty.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
-            self.full_range = r == MFNominalRange_0_255.0 as u32;
-        }
-        self.bt709 = match ty.GetUINT32(&MF_MT_YUV_MATRIX) {
-            Ok(m) if m == MFVideoTransferMatrix_BT709.0 as u32 => true,
-            Ok(m) if m == MFVideoTransferMatrix_BT601.0 as u32 => false,
-            _ => self.crop.3 >= 720,
-        };
+        self.layout = Layout::of(&ty);
         let info = self.mft.GetOutputStreamInfo(0).map_err(err)?;
         self.provides_samples = info.dwFlags & 0x300 != 0;
         self.out_size = info.cbSize;
@@ -182,7 +227,7 @@ impl H264Decoder {
                 None
             } else {
                 let s = MFCreateSample().map_err(err)?;
-                let need = self.out_size.max(self.stride * self.coded.1 * 3 / 2);
+                let need = self.out_size.max(self.layout.stride * self.layout.coded.1 * 3 / 2);
                 let b = MFCreateMemoryBuffer(need).map_err(err)?;
                 s.AddBuffer(&b).map_err(err)?;
                 Some(s)
@@ -200,7 +245,7 @@ impl H264Decoder {
             match r {
                 Ok(()) => {
                     if let Some(s) = sample {
-                        if let Some(f) = self.extract(&s) {
+                        if let Some(f) = self.layout.extract(&s) {
                             out.push(f);
                         }
                     }
@@ -217,43 +262,6 @@ impl H264Decoder {
             }
         }
         Ok(())
-    }
-
-    unsafe fn extract(&self, sample: &IMFSample) -> Option<Nv12> {
-        let pts = sample.GetSampleTime().unwrap_or(0).max(0) as u64 / 10;
-        let buf = sample.ConvertToContiguousBuffer().ok()?;
-        let mut p = std::ptr::null_mut();
-        let mut len = 0u32;
-        buf.Lock(&mut p, None, Some(&mut len)).ok()?;
-        let src = std::slice::from_raw_parts(p, len as usize);
-        let stride = self.stride as usize;
-        let mut coded_h = self.coded.1 as usize;
-        if stride * coded_h * 3 / 2 > src.len() {
-            coded_h = src.len() * 2 / 3 / stride; // буфер короче заявленного — считаем по факту
-        }
-        let (cx, cy, cw, ch) = (self.crop.0 as usize, self.crop.1 as usize, self.crop.2 as usize, self.crop.3 as usize);
-        let res = if cw + cx <= stride && cy + ch <= coded_h && ch >= 2 {
-            let mut data = Vec::with_capacity(cw * ch * 3 / 2);
-            if cw == stride && cx == 0 {
-                data.extend_from_slice(&src[cy * stride..(cy + ch) * stride]);
-                let uv0 = stride * coded_h + (cy / 2) * stride;
-                data.extend_from_slice(&src[uv0..uv0 + (ch / 2) * stride]);
-            } else {
-                for row in 0..ch {
-                    let o = (cy + row) * stride + cx;
-                    data.extend_from_slice(&src[o..o + cw]);
-                }
-                for row in 0..ch / 2 {
-                    let o = stride * coded_h + (cy / 2 + row) * stride + cx;
-                    data.extend_from_slice(&src[o..o + cw]);
-                }
-            }
-            Some(Nv12 { w: cw as u32, h: ch as u32, data, pts, full_range: self.full_range, bt709: self.bt709 })
-        } else {
-            None
-        };
-        let _ = buf.Unlock();
-        res
     }
 }
 

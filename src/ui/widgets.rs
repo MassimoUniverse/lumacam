@@ -438,6 +438,20 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, active: bool, tip: &str) -
 }
 
 /// «Таблетка» выбора (профили, найденные телефоны, цвета фона).
+/// Кружок цвета: помада, румяна.
+pub fn swatch(ui: &mut Ui, hex: &str, selected: bool, name: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, name));
+    let color = Color32::from_hex(hex).unwrap_or(TEXT_DIM);
+    let r = if resp.hovered() || selected { 12.0 } else { 11.0 };
+    ui.painter().circle_filled(rect.center(), r, color);
+    if selected || resp.has_focus() {
+        ui.painter().circle_stroke(rect.center(), 15.0, Stroke::new(2.0_f32, if selected { ACCENT } else { TEXT }));
+    }
+    resp.on_hover_text(name)
+}
+
 pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), font_medium(13.0), TEXT);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 32.0), Sense::click());

@@ -3,11 +3,13 @@
 #![cfg_attr(all(not(debug_assertions), not(feature = "console")), windows_subsystem = "windows")]
 
 mod auto;
+mod camo;
 mod decode;
 mod discovery;
 mod droidcam;
 mod engine;
 mod gpu;
+mod mesh;
 mod obs_link;
 mod pacer;
 mod recorder;
@@ -16,9 +18,11 @@ mod settings;
 mod sps;
 mod ui;
 mod update;
+mod psk;
 mod usbmux;
 mod vcam;
 mod vision;
+mod webcam;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -202,6 +206,40 @@ fn main() {
             }
         }
         return;
+    }
+    if let (Some(a), Some(b)) = (args.get("--mesh-test"), args.get("--out")) {
+        println!("{}", mesh::self_test(&a, &b).unwrap_or_else(|e| format!("ошибка: {e}")));
+        return;
+    }
+    if args.has("--cameras") {
+        // какие камеры видит программа и что с Camo
+        let list = webcam::list();
+        for d in &list {
+            println!("{}", d.name);
+        }
+        println!("Camo: {:?}", webcam::camo(&list));
+        return;
+    }
+    if args.has("--camo-pair") {
+        // сопряжение без окна: печатает приглашение (LUMACAM_CAMO_SHOW_INVITE) и ждёт телефон
+        let mut book = camo::Book::load();
+        let p = camo::Pairing::start(book.my_id.clone(), || {});
+        let code = loop {
+            std::thread::sleep(Duration::from_millis(100));
+            match p.state() {
+                camo::PairState::Done(phone) => {
+                    println!("сопряжён: {}", phone.name);
+                    book.remember(phone);
+                    break book.save().map_or(1, |_| 0);
+                }
+                camo::PairState::Failed(e) => {
+                    println!("ошибка: {e}");
+                    break 1;
+                }
+                _ => {}
+            }
+        };
+        std::process::exit(code);
     }
     if args.has("--discover") {
         for f in discovery::discover(discovery::DEFAULT_PORT) {

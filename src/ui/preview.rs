@@ -109,7 +109,10 @@ impl App {
 
         // ---- сведения о потоке
         let mbit = st.kbps / 1000.0;
-        let line = format!("{}×{}   {:.0} к/с   {:.1} Мбит/с", st.size.0, st.size.1, stats.fps_out.round(), mbit);
+        let mut line = format!("{}×{}   {:.0} к/с", st.size.0, st.size.1, stats.fps_out.round());
+        if st.proto != "camera" {
+            line += &format!("   {mbit:.1} Мбит/с");
+        }
         let r = overlay_chip(&p, rect.left_top() + vec2(12.0, 12.0), Align2::LEFT_TOP, &line, TEXT);
         if stats.info.low_light {
             overlay_chip(&p, r.left_bottom() + vec2(0.0, 6.0), Align2::LEFT_TOP, &format!("{}  Мало света — включено шумоподавление", icon::MOON), TEXT_DIM);
@@ -164,7 +167,10 @@ impl App {
         ui.painter().rect_filled(area, R_LG as f32, PANEL);
         ui.painter().rect_stroke(area, R_LG as f32, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
         let usb = self.s.transport == "usb";
-        let host = if usb { "телефону по USB".to_string() } else { self.s.host.trim().to_string() };
+        let local = self.s.transport == "camera";
+        let camo = self.s.transport == "camo";
+        let mut go_pair = false;
+        let host = if usb { "телефону по USB".to_string() } else { self.source_name() };
         let block_h: f32 = 300.0;
         let inner = Rect::from_center_size(area.center(), vec2(area.width().min(460.0), block_h.min(area.height() - 24.0)));
         let mut go_connect = false;
@@ -179,7 +185,7 @@ impl App {
                     ui.add_space(40.0);
                     spinner(ui, 30.0);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("Подключаюсь к {host}")).font(font_semibold(18.0)));
+                    ui.label(RichText::new(if camo { "Жду телефон с Camo".to_string() } else { format!("Подключаюсь к {host}") }).font(font_semibold(18.0)));
                     ui.label(RichText::new(if st.message.is_empty() { "Подключение…" } else { &st.message }).size(14.0).color(TEXT_DIM));
                     ui.add_space(8.0);
                     go_cancel = Btn::new("Отмена", Kind::Ghost).min_width(160.0).show(ui).clicked();
@@ -193,20 +199,40 @@ impl App {
                     }
                     ui.add_space(4.0);
                     go_connect = Btn::new("Повторить сейчас", Kind::Primary).height(40.0).min_width(260.0).show(ui).clicked();
-                    go_find = Btn::new(&format!("{}  Найти телефон в сети", icon::MAGNIFYING_GLASS), Kind::Ghost).min_width(260.0).show(ui).clicked();
+                    if local {
+                        go_manual = Btn::new("Выбрать камеру", Kind::Ghost).min_width(260.0).show(ui).clicked();
+                    } else if camo {
+                        go_pair = Btn::new("Подключить по QR-коду заново", Kind::Ghost).min_width(260.0).show(ui).clicked();
+                    } else {
+                        go_find = Btn::new(&format!("{}  Найти телефон в сети", icon::MAGNIFYING_GLASS), Kind::Ghost).min_width(260.0).show(ui).clicked();
+                    }
                     go_cancel = Btn::new("Остановить попытки", Kind::Ghost).min_width(260.0).show(ui).clicked();
                 }
                 _ => {
                     ui.label(RichText::new(icon::DEVICE_MOBILE).size(44.0).color(TEXT_FAINT));
-                    ui.label(RichText::new("Телефон не подключён").font(font_semibold(18.0)));
-                    let how = if usb {
+                    ui.label(RichText::new(if local { "Камера не подключена" } else { "Телефон не подключён" }).font(font_semibold(18.0)));
+                    let how = if camo {
+                        "Откройте Camo на телефоне. Camo Studio на компьютере не нужна, телефон и компьютер должны быть в одной сети Wi-Fi."
+                    } else if local {
+                        "Откройте Camo Studio и подключите в ней телефон. Подойдёт и любая другая камера компьютера."
+                    } else if usb {
                         "Откройте DroidCam на iPhone и подключите его кабелем. На телефоне нажмите «Доверять этому компьютеру»."
                     } else {
                         "Откройте DroidCam на iPhone. Телефон и компьютер должны быть в одной сети Wi-Fi."
                     };
                     ui.add(egui::Label::new(RichText::new(how).size(14.0).color(TEXT_DIM)).wrap());
                     ui.add_space(4.0);
-                    if self.discover_rx.is_some() {
+                    if camo {
+                        if self.can_connect() {
+                            go_connect = Btn::new("Подключиться", Kind::Primary).height(40.0).min_width(260.0).show(ui).clicked();
+                            go_pair = Btn::new("Подключить другой телефон", Kind::Ghost).min_width(260.0).show(ui).clicked();
+                        } else {
+                            go_pair = Btn::new("Подключить по QR-коду", Kind::Primary).height(40.0).min_width(260.0).show(ui).clicked();
+                        }
+                    } else if local {
+                        go_connect = Btn::new(&format!("Подключиться к {host}"), Kind::Primary).height(40.0).min_width(260.0).show(ui).clicked();
+                        go_manual = Btn::new("Выбрать другую камеру", Kind::Ghost).min_width(260.0).show(ui).clicked();
+                    } else if self.discover_rx.is_some() {
                         ui.horizontal(|ui| {
                             ui.add_space((ui.available_width() - 190.0).max(0.0) / 2.0);
                             spinner(ui, 16.0);
@@ -222,7 +248,7 @@ impl App {
                         go_connect = Btn::new(&format!("Подключиться к {host}"), Kind::Primary).height(40.0).min_width(260.0).show(ui).clicked();
                         go_find = Btn::new(&format!("{}  Найти другой телефон", icon::MAGNIFYING_GLASS), Kind::Ghost).min_width(260.0).show(ui).clicked();
                     }
-                    if let Some(list) = &self.found {
+                    if let Some(list) = self.found.as_ref().filter(|_| !local && !camo) {
                         for f in list.iter().take(3) {
                             let label = format!("{}{}", f.host, if f.confirmed { "  ·  DroidCam" } else { "" });
                             if Btn::new(&label, Kind::Secondary).min_width(260.0).tip("Подключиться к этому адресу").show(ui).clicked() {
@@ -247,6 +273,11 @@ impl App {
         }
         if go_find {
             self.start_discovery();
+        }
+        if go_pair {
+            self.engine.disconnect();
+            self.reconnect_at = None;
+            self.open_camo_pairing(ui.ctx());
         }
         if go_manual {
             self.tab = Tab::Camera;
@@ -308,10 +339,15 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.set_height(CONTROL_H);
-            ui.add_enabled_ui(live, |ui| {
+            // у камер компьютера фокусом и вспышкой управляет их собственная программа,
+            // а Camo наводит фокус сам
+            let camo = self.s.transport == "camo";
+            ui.add_enabled_ui(live && !camo && self.s.transport != "camera", |ui| {
                 if Btn::new(&format!("{}  Автофокус", icon::CROSSHAIR), Kind::Secondary).tip("Навести фокус заново  ·  F").show(ui).clicked() {
                     self.engine.cmd(Cmd::TriggerAf);
                 }
+            });
+            ui.add_enabled_ui(live && self.s.transport != "camera", |ui| {
                 let torch = cam.flag("led_on");
                 let kind = if torch { Kind::Active } else { Kind::Secondary };
                 if Btn::new(&format!("{}  Фонарик", icon::FLASHLIGHT), kind).tip("Вспышка телефона как подсветка  ·  L").show(ui).clicked() {

@@ -1,6 +1,6 @@
 [package]
 name = "lumacam"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "LumaCam — клиент DroidCam с обработкой на видеокарте"
 license = "MIT"
@@ -28,6 +28,16 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 sha2 = "0.10"
 base64 = "0.22"
 tract-onnx = "0.23"
+
+# Camo: TLS 1.3 видеоканала, TLS 1.2 с ключом из QR-кода и сам QR-код
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+aes = "0.8"
+cbc = "0.1"
+qrcodegen = "1.8"
+
+# the implement macro of the windows crate expects it by name
+windows-core = "0.58"
 
 [dependencies.windows]
 version = "0.58"

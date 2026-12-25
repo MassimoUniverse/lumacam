@@ -9,6 +9,7 @@
 pub mod theme;
 pub mod widgets;
 
+mod camo;
 mod panels;
 mod preview;
 
@@ -25,6 +26,7 @@ use crate::engine::{self, Cmd, Engine, Stats, ToastKind};
 use crate::obs_link::{self, ObsInfo, ObsLink};
 use crate::settings::{Settings, Store};
 use crate::update::{self, Updater};
+use crate::webcam;
 use theme::*;
 use widgets::*;
 
@@ -68,6 +70,8 @@ enum Dialog {
     SaveProfile { name: String, focus: bool },
     DeleteProfile(String),
     Update,
+    /// QR-код для Camo на телефоне
+    Camo(crate::camo::Pairing),
 }
 
 /// Параметры запуска для проверки интерфейса без показа окна.
@@ -78,7 +82,7 @@ pub struct Shot {
     pub tab: usize,
     pub scroll: f32,
     pub requested: bool,
-    /// показать окно обновления в этом состоянии: available | downloading | installed | failed
+    /// показать окно: обновления — available | downloading | installed | failed, QR-код — camo
     pub update: String,
 }
 
@@ -92,6 +96,12 @@ pub struct App {
     preview_px: u32,
     toasts: Vec<UiToast>,
     host_edit: String,
+    /// телефоны с Camo, подключённые по QR-коду
+    pub(crate) camo_book: crate::camo::Book,
+    /// камеры этого компьютера и состояние Camo Studio
+    pub(crate) cams: Option<(Vec<webcam::Device>, webcam::Camo)>,
+    cams_rx: Option<Receiver<(Vec<webcam::Device>, webcam::Camo)>>,
+    cams_at: Option<Instant>,
     port_edit: String,
     relay_port_edit: String,
     discover_rx: Option<Receiver<Vec<Found>>>,
@@ -150,6 +160,10 @@ impl App {
             // путь запоминаем до обновления: потом работающий файл называется уже иначе
             exe: std::env::current_exe().unwrap_or_default(),
             host_edit: s.host.clone(),
+            camo_book: crate::camo::Book::load(),
+            cams: None,
+            cams_rx: None,
+            cams_at: None,
             port_edit: s.port.to_string(),
             relay_port_edit: s.relay_port.to_string(),
             conn_key: engine::conn_key(&s),
@@ -178,6 +192,9 @@ impl App {
         if app.s.connect_on_start && app.can_connect() {
             app.engine.connect();
         }
+        if app.shot.as_ref().is_some_and(|s| s.update == "camo") {
+            app.open_camo_pairing(&cc.egui_ctx);
+        }
         if updated {
             app.toast(ToastKind::Ok, format!("LumaCam обновлена до версии {}", update::VERSION), None);
         }
@@ -193,7 +210,11 @@ impl App {
 
     /// Есть ли к чему подключаться: по кабелю адрес не нужен.
     pub(crate) fn can_connect(&self) -> bool {
-        self.s.transport == "usb" || !self.host_edit.trim().is_empty()
+        match self.s.transport.as_str() {
+            "wifi" => !self.host_edit.trim().is_empty(),
+            "camo" => !self.camo_book.phones.is_empty(),
+            _ => true,
+        }
     }
 
     fn connect(&mut self) {
@@ -212,6 +233,35 @@ impl App {
             }
         }
         self.port_edit = self.s.port.to_string();
+    }
+
+    /// К чему подключаемся — для подписей.
+    pub(crate) fn source_name(&self) -> String {
+        match self.s.transport.as_str() {
+            "usb" => "iPhone по USB".into(),
+            "camera" => webcam::title(&self.s.camera).into(),
+            "camo" => self.camo_book.phones.first().map_or("Camo".into(), |p| format!("Camo · {}", p.name)),
+            _ => self.s.host.trim().to_string(),
+        }
+    }
+
+    /// Список камер обновляется в фоне раз в две секунды, пока он нужен на экране.
+    pub(crate) fn poll_cameras(&mut self) {
+        if let Some(rx) = &self.cams_rx {
+            if let Ok(v) = rx.try_recv() {
+                self.cams = Some(v);
+                self.cams_rx = None;
+            }
+        } else if self.cams_at.map(|t| t.elapsed().as_secs_f32() > 2.0).unwrap_or(true) {
+            self.cams_at = Some(Instant::now());
+            let (tx, rx) = unbounded();
+            std::thread::spawn(move || {
+                let list = webcam::list();
+                let camo = webcam::camo(&list);
+                let _ = tx.send((list, camo));
+            });
+            self.cams_rx = Some(rx);
+        }
     }
 
     fn start_discovery(&mut self) {
@@ -357,7 +407,7 @@ impl App {
         let live = st.state == State::Streaming;
         for k in pressed {
             match k {
-                Key::F if live => {
+                Key::F if live && !matches!(self.s.transport.as_str(), "camera" | "camo") => {
                     self.engine.cmd(Cmd::TriggerAf);
                     self.toast(ToastKind::Info, "Навожу фокус", None);
                 }
@@ -504,8 +554,8 @@ impl App {
 
     fn connection_pill(&mut self, ui: &mut egui::Ui, st: &Status) {
         let (color, text, detail) = match st.state {
-            State::Streaming => (OK, "В эфире", self.s.host.clone()),
-            State::Connecting => (ACCENT, "Подключение", if st.attempt > 1 { format!("попытка {}", st.attempt) } else { self.s.host.clone() }),
+            State::Streaming => (OK, "В эфире", self.source_name()),
+            State::Connecting => (ACCENT, "Подключение", if st.attempt > 1 { format!("попытка {}", st.attempt) } else { self.source_name() }),
             State::Error => (DANGER, "Нет связи", "см. «Камера»".to_string()),
             State::Idle => (TEXT_FAINT, "Не подключено", String::new()),
         };
@@ -646,7 +696,11 @@ impl App {
         let mut close = false;
         let frame = Frame::popup(&ctx.style()).inner_margin(Margin::same(20));
         let resp = egui::Modal::new(egui::Id::new("dialog")).frame(frame).show(ctx, |ui| {
-            ui.set_width(if matches!(keep, Some(Dialog::Update)) { 460.0 } else { 360.0 });
+            ui.set_width(match keep {
+                Some(Dialog::Update) => 460.0,
+                Some(Dialog::Camo(_)) => 560.0,
+                _ => 360.0,
+            });
             ui.spacing_mut().item_spacing.y = 12.0;
             match keep.as_mut().unwrap() {
                 Dialog::SaveProfile { name, focus } => {
@@ -681,6 +735,7 @@ impl App {
                     });
                 }
                 Dialog::Update => close = self.update_dialog(ui),
+                Dialog::Camo(p) => close = self.camo_dialog(ui, p),
                 Dialog::DeleteProfile(name) => {
                     ui.label(RichText::new(format!("Удалить профиль «{name}»?")).font(font_semibold(17.0)));
                     hint(ui, "Текущая картинка не изменится, пропадёт только сохранённый набор настроек.");

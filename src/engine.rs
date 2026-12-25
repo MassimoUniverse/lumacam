@@ -10,6 +10,7 @@ use crate::auto::{self, Auto};
 use crate::decode;
 use crate::droidcam::{ConnCfg, Payload, Source, State};
 use crate::gpu::{self, FrameParams, Gpu, SrcImage, FOCUS_H, FOCUS_W};
+use crate::mesh::{Roi, Shown, Tracker};
 use crate::pacer::Pacer;
 use crate::recorder::Recorder;
 use crate::relay::{Relay, RelayFrame};
@@ -39,6 +40,8 @@ pub struct Stats {
     pub faces: Vec<[f32; 4]>,
     pub face_ms: f32,
     pub mask_ms: f32,
+    /// точки лица: время счёта, мс, и ошибка
+    pub mesh: (f32, String),
     pub vision_error: String,
     /// опоздания кадров (сеть + обработка), мс: медиана, 98-й процентиль, максимум
     pub late: [f32; 3],
@@ -73,6 +76,7 @@ impl Default for Stats {
             faces: Vec::new(),
             face_ms: 0.0,
             mask_ms: 0.0,
+            mesh: (0.0, String::new()),
             vision_error: String::new(),
             late: [0.0; 3],
             frame_ms: 0.0,
@@ -264,6 +268,9 @@ impl Engine {
         let s = self.store.get();
         self.source.connect(ConnCfg {
             transport: s.transport.clone(),
+            camera: s.camera.clone(),
+            lens: s.camo_lens.clone(),
+            fps: s.out_fps.max(1) as f32,
             host: s.host.trim().to_string(),
             port: s.port,
             protocol: s.protocol.clone(),
@@ -345,6 +352,7 @@ fn run(store: Arc<Store>, source: Arc<Source>, relay: Arc<Relay>, shared: Arc<Sh
     let mut last_idle_emit = Instant::now();
     let mut ev = 0f32;
     let vision = Vision::start();
+    let mut tracker = Tracker::start();
     let mut framer = auto::Framer::default();
     let mut faces_out: Vec<[f32; 4]> = Vec::new();
     let mut mask_seq = 0u64;
@@ -545,6 +553,7 @@ fn run(store: Arc<Store>, source: Arc<Source>, relay: Arc<Relay>, shared: Arc<Sh
             pacer.reset();
             lut_dirty = true;
             vision.reset();
+            tracker.reset();
             framer.reset();
             faces_out.clear();
             gpu.set_mask(None);
@@ -665,7 +674,8 @@ fn run(store: Arc<Store>, source: Arc<Source>, relay: Arc<Relay>, shared: Arc<Sh
             lut_dirty = false;
         }
         // ---- лица и силуэт: нейросети считают в своём потоке, здесь берём последний результат
-        let need_faces = s.auto_frame || s.skin_smooth > 0 || s.show_faces || (s.auto_exposure && s.ae_face_priority) || s.smart_af;
+        let beauty = s.beauty_on();
+        let need_faces = s.auto_frame || beauty || s.show_faces || (s.auto_exposure && s.ae_face_priority) || s.smart_af;
         let vs = vision.state();
         vis_info = (vs.face_ms, vs.mask_ms, vs.error.clone());
         let faces_live = need_faces && vs.error.is_empty();
@@ -689,6 +699,11 @@ fn run(store: Arc<Store>, source: Arc<Source>, relay: Arc<Relay>, shared: Arc<Sh
         let (geo, fo) = framer.update(img.size(), (ow, oh), s, faces_src, now_s, dt_frame, faces_live);
         faces_out = fo;
         let (iw, ih) = img.size();
+        // ---- точки лица для эффектов: размер повёрнутого кадра, как у детектора
+        let (rw, rh) = if s.rotate.rem_euclid(180) == 90 { (ih as f32, iw as f32) } else { (iw as f32, ih as f32) };
+        let (shown, mesh_job) = if beauty && faces_live { tracker.update(faces_src, rw, rh, now_s, dt_frame) } else { (Vec::new(), None) };
+        let (mesh_ms, mesh_error) = tracker.info();
+        shared.stats.lock().mesh = (if beauty { mesh_ms } else { 0.0 }, mesh_error.clone());
         let portrait = (s.rotate.rem_euclid(180) == 90) != (ih > iw);
         let det = (need_faces && now_s - last_det_t >= 0.09).then(|| if portrait { (192, 320) } else { (320, 192) });
         if det.is_some() {
@@ -752,8 +767,14 @@ fn run(store: Arc<Store>, source: Arc<Source>, relay: Arc<Relay>, shared: Arc<Sh
             bg_mode,
             bg_blur: s.bg_blur.clamp(0, 100) as f32 / 100.0,
             bg_color: parse_color(&s.bg_color),
-            skin: if faces_out.is_empty() { 0.0 } else { s.skin_smooth.clamp(0, 100) as f32 / 100.0 },
+            // запасной путь: точки лица не работают — сглаживаем по овалу из детектора
+            skin: if faces_out.is_empty() || !s.beauty || mesh_error.is_empty() { 0.0 } else { s.skin_smooth.clamp(0, 100) as f32 / 100.0 },
             faces: [faces_out.first().copied().unwrap_or([0.0; 4]), faces_out.get(1).copied().unwrap_or([0.0; 4])],
+            beauty: (!shown.is_empty()).then(|| beauty_params(s, &shown, &geo, (rw, rh), ow)),
+            mesh: mesh_job.map(|(_, r)| {
+                let (x, y) = (r.side / rw, r.side / rh);
+                gpu::MeshCrop { c: [r.c[0] / rw, r.c[1] / rh], ax: [r.cos * x, r.sin * y], ay: [-r.sin * x, r.cos * y] }
+            }),
             compare: s.compare_split,
             peaking: s.show_peaking,
             zebra: s.show_zebra,
@@ -762,6 +783,9 @@ fn run(store: Arc<Store>, source: Arc<Source>, relay: Arc<Relay>, shared: Arc<Sh
         let mut out = gpu.process(&img, &params);
         if let Some((w, h, rgba)) = out.det.take() {
             vision.find_faces(w as usize, h as usize, rgba, now_s);
+        }
+        if let (Some(rgba), Some((id, roi))) = (out.mesh.take(), mesh_job) {
+            tracker.submit(id, roi, rgba, now_s);
         }
         if let Some(rgba) = out.seg.take() {
             vision.find_mask(rgba);
@@ -852,6 +876,49 @@ fn save_snapshot(gpu: &Gpu, dir: &str, shared: &Arc<Shared>) {
     });
 }
 
+/// Настройки и найденные лица → то, что понимает шейдер.
+fn beauty_params(s: &Settings, shown: &[Shown], geo: &auto::Geometry, src: (f32, f32), out_w: u32) -> gpu::Beauty {
+    let k = |v: i32| v.clamp(0, 100) as f32 / 100.0;
+    let rgb = |c: &str| {
+        let [r, g, b] = parse_color(c);
+        [r, g, b, 0.0]
+    };
+    let n = shown.len().min(2);
+    let mut u = gpu::BeautyUniform {
+        a: [k(s.skin_smooth), k(s.face_tone), k(s.face_glow), k(s.face_under_eyes)],
+        b: [k(s.face_eyes), k(s.face_teeth), k(s.face_lips), k(s.face_blush)],
+        c: [k(s.face_slim), k(s.face_eye_size), k(s.face_nose), n as f32],
+        lips: rgb(&s.face_lips_color),
+        blush: rgb(&s.face_blush_color),
+        ..Default::default()
+    };
+    let mut masks = [None, None];
+    for (i, f) in shown.iter().take(2).enumerate() {
+        let l = &f.look;
+        let r: &Roi = &l.roi;
+        let (m, o) = r.from_out(&geo.crop, &geo.dst, src.0, src.1);
+        let det = m[0] * m[3] - m[1] * m[2];
+        if det.abs() < 1e-9 {
+            continue;
+        }
+        let three = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+        u.face[i] = gpu::FaceUniform {
+            m,
+            o: [o[0], o[1], f.alpha, l.front],
+            inv: [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det],
+            // сторона квадрата в пикселях выхода
+            skin: [l.skin[0], l.skin[1], l.skin[2], r.side / (geo.crop[2] * src.0) * geo.dst[2] * out_w as f32],
+            eyes: [three(l.eyes[0]), three(l.eyes[1])],
+            under: l.under,
+            blush: l.blush,
+            nose: three(l.nose),
+            jaw: std::array::from_fn(|j| [l.jaw[j * 2][0], l.jaw[j * 2][1], l.jaw[j * 2 + 1][0], l.jaw[j * 2 + 1][1]]),
+        };
+        masks[i] = Some((l.seq, l.mask.clone()));
+    }
+    gpu::Beauty { u, masks }
+}
+
 /// «#rrggbb» → доли 0..1.
 fn parse_color(text: &str) -> [f32; 3] {
     let t = text.trim().trim_start_matches('#');
@@ -861,5 +928,11 @@ fn parse_color(text: &str) -> [f32; 3] {
 
 /// Настройки, от которых зависит подключение: при их смене нужно переподключиться.
 pub fn conn_key(s: &Settings) -> String {
+    if s.transport == "camera" {
+        return format!("camera|{}|{}|{}", s.camera, s.resolution, s.out_fps);
+    }
+    if s.transport == "camo" {
+        return format!("camo|{}|{}", s.resolution, s.out_fps); // объектив меняется на ходу
+    }
     format!("{}|{}|{}|{}|{}|{}", s.transport, s.host.trim(), s.port, s.protocol, s.codec, s.resolution)
 }
