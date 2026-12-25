@@ -147,6 +147,8 @@ struct Inner {
     rest_ok: Mutex<Option<bool>>,
     /// Camo: камеры телефона и команды, которые ждут отправки
     lenses: Mutex<Vec<camo::Lens>>,
+    /// объектив, который выбран сейчас: с ним же и переподключаемся
+    lens: Mutex<String>,
     camo_out: Mutex<Vec<(u8, Value)>>,
     log: Logger,
 }
@@ -173,8 +175,17 @@ impl Source {
     }
 
     pub fn connect(&self, cfg: ConnCfg) {
+        // тот же телефон (сменили качество) — его камеры известны, пульт не должен пропадать
+        let mut cam = match &*self.cur.lock() {
+            Some(i) if i.cfg.transport == cfg.transport && i.cfg.host == cfg.host => i.cam.lock().clone(),
+            _ => CamState::default(),
+        };
+        if cam.info.contains_key("led_on") {
+            cam.info.insert("led_on".into(), false.into()); // камера запускается заново — вспышка гаснет
+        }
         self.disconnect();
         let http = matches!(cfg.transport.as_str(), "wifi" | "usb");
+        let lens = cfg.lens.clone();
         let inner = Arc::new(Inner {
             cfg,
             stop: AtomicBool::new(false),
@@ -183,7 +194,7 @@ impl Source {
             seq: self.seq.clone(),
             status: Mutex::new(Status { state: State::Connecting, message: "Подключение…".into(), ..Default::default() }),
             rate: Mutex::new((None, 0.0)),
-            cam: Mutex::new(CamState::default()),
+            cam: Mutex::new(cam),
             pending: Mutex::new(Vec::new()),
             wake: (Mutex::new(false), Condvar::new()),
             sock: Mutex::new(None),
@@ -191,6 +202,7 @@ impl Source {
             zoom_level: Mutex::new(1.0),
             rest_ok: Mutex::new(None),
             lenses: Mutex::new(Vec::new()),
+            lens: Mutex::new(lens),
             camo_out: Mutex::new(Vec::new()),
             log: self.log.clone(),
         });
@@ -409,8 +421,9 @@ impl Inner {
         }
         if self.cfg.transport == "camo" {
             let r = self.stream_camo();
+            // список камер и выбранный объектив остаются: телефон вернётся с теми же
             let mut cam = self.cam.lock();
-            cam.info.clear();
+            cam.info.insert("led_on".into(), false.into());
             cam.version += 1;
             return r;
         }
@@ -696,10 +709,10 @@ impl Inner {
         let Some((list, best)) = camo::lenses(info) else { return };
         let mut cam = self.cam.lock();
         let ids: Vec<String> = list.iter().map(|l| l.id.clone()).collect();
-        if cam.camera_ids != ids {
+        if cam.camera_ids != ids || !cam.info.contains_key("active") {
             // выбранный раньше объектив, если он у телефона есть, иначе тот, что предлагает телефон
             let at = |id: &str| ids.iter().position(|x| x == id);
-            let active = at(&self.cfg.lens).or_else(|| at(&best)).unwrap_or(0);
+            let active = at(&self.lens.lock()).or_else(|| at(&best)).unwrap_or(0);
             cam.info.insert("active".into(), active.into());
             cam.info.entry("led_on").or_insert(false.into());
             cam.cameras = list.iter().map(|l| l.name.clone()).collect();
@@ -735,6 +748,7 @@ impl Inner {
             "camera" => {
                 let i = value.unwrap_or(0.0).max(0.0) as usize;
                 let Some((id, size, fps)) = self.camo_mode(i) else { return false };
+                *self.lens.lock() = id.clone();
                 cam.info.insert("active".into(), i.into());
                 cam.info.insert("led_on".into(), false.into());
                 camo::switch_message(&id, size, fps)

@@ -6,7 +6,7 @@ use super::theme::*;
 use super::widgets::*;
 use super::{icon, open_folder, App, Tab};
 use crate::auto::LOOKS;
-use crate::droidcam::{CamState, State, Status};
+use crate::droidcam::{State, Status};
 use crate::engine::{Stats, ToastKind};
 use crate::settings::Settings;
 use crate::webcam::Camo;
@@ -24,18 +24,8 @@ fn reset_link(ui: &mut Ui, show: bool) -> bool {
         .clicked()
 }
 
-fn camera_name(raw: &str) -> String {
-    match raw.to_lowercase().as_str() {
-        "back" => "Основная".into(),
-        "front" => "Фронтальная".into(),
-        "ultrawide" | "ultra wide" | "wide" => "Широкая".into(),
-        "telephoto" | "tele" => "Теле".into(),
-        _ => raw.to_string(),
-    }
-}
-
 impl App {
-    pub(super) fn side_panel(&mut self, ctx: &egui::Context, st: &Status, stats: &Stats, cam: &CamState) {
+    pub(super) fn side_panel(&mut self, ctx: &egui::Context, st: &Status, stats: &Stats) {
         egui::SidePanel::right("side")
             .exact_width(SIDE_W)
             .resizable(false)
@@ -61,7 +51,7 @@ impl App {
                         match self.tab {
                             Tab::Picture => self.tab_picture(ui),
                             Tab::Portrait => self.tab_portrait(ui, st, stats),
-                            Tab::Camera => self.tab_camera(ui, st, cam),
+                            Tab::Camera => self.tab_camera(ui, st),
                             Tab::Frame => self.tab_frame(ui),
                             Tab::Output => self.tab_output(ui, st, stats),
                         }
@@ -345,7 +335,7 @@ impl App {
         }
     }
 
-    fn tab_camera(&mut self, ui: &mut Ui, st: &Status, cam: &CamState) {
+    fn tab_camera(&mut self, ui: &mut Ui, st: &Status) {
         let mut do_connect = false;
         let mut do_disconnect = false;
         let mut do_find = false;
@@ -485,121 +475,10 @@ impl App {
             self.open_camo_pairing(ui.ctx());
         }
 
-        // ---- пульт камеры телефона
-        let live = st.state == State::Streaming;
-        let has_remote = live && !cam.info.is_empty();
-        let mut actions: Vec<(&'static str, &'static str, Option<f64>)> = Vec::new();
-        let zoom = self.phone_value("zmValue", cam.num("zmValue").unwrap_or(1.0));
-        let ev = self.phone_value("evValue", cam.num("evValue").unwrap_or(0.0));
-        let mf = self.phone_value("mfValue", cam.num("mfValue").unwrap_or(0.5));
-        let wb = self.phone_value("wbValue", cam.num("wbValue").unwrap_or(4500.0));
-        card(ui, icon::DEVICE_MOBILE, if self.s.transport == "camera" { "Управление камерой" } else { "Камера телефона" }, |ui| {
-            if self.s.transport == "camera" {
+        if self.s.transport == "camera" {
+            card(ui, icon::DEVICE_MOBILE, "Управление камерой", |ui| {
                 hint(ui, "Объектив, зум и фокус настраиваются в самой Camo Studio или в программе камеры.");
-                return;
-            }
-            if !live {
-                hint(ui, "Управление объективом, зумом и фокусом телефона появится после подключения.");
-                return;
-            }
-            if !has_remote {
-                hint(ui, "Эта версия DroidCam не отдаёт состояние камеры. Доступны только автофокус и фонарик — кнопки под картинкой.");
-                return;
-            }
-            if self.s.transport == "camo" {
-                let active = cam.num("active").unwrap_or(0.0) as usize;
-                ui.label(RichText::new("Объектив").size(13.0).color(TEXT_DIM));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    for (i, name) in cam.cameras.iter().enumerate() {
-                        if chip(ui, name, i == active).clicked() && i != active {
-                            if let Some(id) = cam.camera_ids.get(i) {
-                                self.s.camo_lens = id.clone();
-                            }
-                            actions.push(("", "camera", Some(i as f64)));
-                        }
-                    }
-                });
-                hint(ui, "Фокус и экспозицию телефон подстраивает сам. Свет, цвет и образы настраиваются на вкладке «Картинка».");
-                return;
-            }
-            if cam.cameras.len() > 1 {
-                let mut active = cam.num("active").unwrap_or(0.0) as usize;
-                let names: Vec<String> = cam.cameras.iter().map(|c| camera_name(c)).collect();
-                let opts: Vec<Seg<usize>> = names.iter().enumerate().map(|(i, n)| Seg::new(i, n.as_str())).collect();
-                ui.label(RichText::new("Объектив").size(13.0).color(TEXT_DIM));
-                if segmented(ui, &mut active, &opts, true) {
-                    actions.push(("active", "camera", Some(active as f64)));
-                }
-            }
-            if super::cam_has(cam, "zmValue") {
-                let (lo, hi) = (cam.num("zmMin").unwrap_or(1.0), cam.num("zmMax").unwrap_or(10.0));
-                if hi > lo {
-                    let mut v = zoom;
-                    if slider(ui, SliderSpec { label: "Зум телефона", min: lo, max: hi.min(10.0), step: 0.1, default: lo, help: "Оптический и цифровой зум самой камеры — качественнее, чем приближение в LumaCam" }, &mut v, |v| format!("{v:.1}×")) {
-                        actions.push(("zmValue", "zoom", Some(v)));
-                    }
-                }
-            }
-            if super::cam_has(cam, "evValue") {
-                let (lo, hi) = (cam.num("evMin").unwrap_or(-8.0).max(-4.0), cam.num("evMax").unwrap_or(8.0).min(4.0));
-                let mut v = ev.clamp(lo, hi);
-                if slider(ui, SliderSpec { label: "Экспозиция телефона", min: lo, max: hi, step: 0.1, default: 0.0, help: "Яркость на стороне камеры: лучше исправлять здесь, чем вытягивать потом" }, &mut v, |v| format!("{v:+.1} EV")) {
-                    actions.push(("evValue", "ev", Some(v)));
-                }
-                let mut lock = cam.flag("aeLock");
-                if toggle_row(ui, "Замок экспозиции", "Телефон перестаёт сам менять яркость", &mut lock) {
-                    actions.push(("", "el_toggle", None));
-                }
-            }
-            separator(ui);
-            let mode = cam.num("focusMode").unwrap_or(0.0) as i32;
-            let mut m = mode;
-            ui.label(RichText::new("Фокус").size(13.0).color(TEXT_DIM));
-            let opts = [Seg::new(0, "По нажатию"), Seg::new(1, "Следящий"), Seg::new(2, "Ручной")];
-            if segmented(ui, &mut m, &opts, true) {
-                if m == 2 {
-                    actions.push(("mfValue", "mf", Some(mf)));
-                } else {
-                    actions.push(("", "focus_mode", Some(m as f64)));
-                }
-            }
-            if mode == 2 {
-                let mut v = mf;
-                if slider(ui, SliderSpec { label: "Дистанция фокуса", min: 0.0, max: 1.0, step: 0.01, default: 0.5, help: "0 — близко, 1 — далеко" }, &mut v, |v| format!("{:.0}%", v * 100.0)) {
-                    actions.push(("mfValue", "mf", Some(v)));
-                }
-            }
-            if super::cam_has(cam, "wbValue") {
-                separator(ui);
-                let mut auto = cam.num("wbMode").unwrap_or(0.0) == 0.0;
-                if toggle_row(ui, "Авто-баланс белого телефона", "Выключите, чтобы задать температуру вручную", &mut auto) {
-                    if auto {
-                        actions.push(("", "wb_auto", None));
-                    } else {
-                        actions.push(("wbValue", "wb_k", Some(wb)));
-                    }
-                }
-                if !auto {
-                    let (lo, hi) = (cam.num("wbMin").unwrap_or(2000.0), cam.num("wbMax").unwrap_or(8000.0));
-                    let mut v = wb.clamp(lo, hi);
-                    if slider(ui, SliderSpec { label: "Температура", min: lo, max: hi, step: 50.0, default: 4500.0f64.clamp(lo, hi), help: "" }, &mut v, |v| format!("{v:.0} K")) {
-                        actions.push(("wbValue", "wb_k", Some(v)));
-                    }
-                }
-                let mut lock = cam.flag("wbLock");
-                if toggle_row(ui, "Замок баланса белого", "", &mut lock) {
-                    actions.push(("", "wb_lock", None));
-                }
-            }
-        });
-        for (key, action, value) in actions {
-            match value {
-                Some(v) if !key.is_empty() => self.phone_set(key, action, v),
-                v => {
-                    self.engine.phone(action, v);
-                }
-            }
+            });
         }
     }
 

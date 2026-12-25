@@ -36,8 +36,9 @@ fn clock(seconds: f32) -> String {
 impl App {
     pub(super) fn center(&mut self, ui: &mut Ui, st: &Status, stats: &Stats, cam: &CamState) {
         let avail = ui.available_rect_before_wrap();
-        let area = Rect::from_min_max(avail.min, pos2(avail.max.x, avail.max.y - BAR_H - 14.0));
-        let bar = Rect::from_min_max(pos2(avail.min.x, avail.max.y - BAR_H), avail.max);
+        let bar_h = if self.has_phone_row(cam) { BAR_H + CONTROL_H + 10.0 } else { BAR_H };
+        let area = Rect::from_min_max(avail.min, pos2(avail.max.x, avail.max.y - bar_h - 14.0));
+        let bar = Rect::from_min_max(pos2(avail.min.x, avail.max.y - bar_h), avail.max);
         self.preview(ui, area, st, stats);
         ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| self.quick_bar(ui, st, stats, cam));
     }
@@ -292,6 +293,9 @@ impl App {
     fn quick_bar(&mut self, ui: &mut Ui, st: &Status, stats: &Stats, cam: &CamState) {
         let live = st.state == State::Streaming;
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        if self.has_phone_row(cam) {
+            self.phone_row(ui, st, cam);
+        }
         ui.horizontal(|ui| {
             ui.set_height(CONTROL_H);
             ui.label(RichText::new("Качество").size(13.0).color(TEXT_FAINT));
@@ -343,7 +347,7 @@ impl App {
             // а Camo наводит фокус сам
             let camo = self.s.transport == "camo";
             ui.add_enabled_ui(live && !camo && self.s.transport != "camera", |ui| {
-                if Btn::new(&format!("{}  Автофокус", icon::CROSSHAIR), Kind::Secondary).tip("Навести фокус заново  ·  F").show(ui).clicked() {
+                if Btn::new(&format!("{}  Автофокус", icon::CROSSHAIR), Kind::Secondary).tip("Навести фокус заново  ·  F").show(ui).on_disabled_hover_text(if camo { "Camo наводит фокус сам" } else { "Доступно после подключения телефона" }).clicked() {
                     self.engine.cmd(Cmd::TriggerAf);
                 }
             });

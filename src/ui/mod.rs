@@ -11,6 +11,7 @@ pub mod widgets;
 
 mod camo;
 mod panels;
+mod phone;
 mod preview;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -911,7 +912,7 @@ impl eframe::App for App {
 
         self.top_bar(ctx, &st);
         self.status_bar(ctx, &st, &stats);
-        self.side_panel(ctx, &st, &stats, &cam);
+        self.side_panel(ctx, &st, &stats);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(16)))
             .show(ctx, |ui| self.center(ui, &st, &stats, &cam));
