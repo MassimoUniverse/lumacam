@@ -144,7 +144,7 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 /// Последний выпуск; `None` — выпусков ещё нет.
 pub fn latest() -> Result<Option<Release>, String> {
     let mut body = Vec::new();
-    let code = https_get(API_HOST, API_PATH, 2 * 1024 * 1024, |chunk, _| body.extend_from_slice(chunk))?;
+    let code = https_get(API_HOST, API_PATH, 2 * 1024 * 1024, None, |chunk, _| body.extend_from_slice(chunk))?;
     match code {
         200 => parse_release(&body).map(Some),
         404 => Ok(None),
@@ -211,41 +211,109 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 pub fn install(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Не нашёл свой файл: {e}"))?;
     let new = sibling(&exe, "new");
-    let res = download(rel, &new, &mut progress).and_then(|_| check_runs(&new, &rel.version)).and_then(|_| swap(&exe, &new));
+    download(rel, &new, &mut progress)?; // начатый файл остаётся: повтор продолжит с того же места
+    let res = check_runs(&new, &rel.version).and_then(|_| swap(&exe, &new));
     if res.is_err() {
         let _ = std::fs::remove_file(&new);
     }
     res
 }
 
+/// Часть файла с `from` по `to` включительно: код ответа и тело по кускам.
+type Fetch<'a> = dyn FnMut(u64, u64, &mut dyn FnMut(&[u8])) -> Result<u32, String> + 'a;
+
+/// Столько раз подряд можно не получить ни байта, прежде чем сдаться.
+const EMPTY_TRIES: u32 = 6;
+const MIN_PART: u64 = 256 * 1024;
+
 fn download(rel: &Release, to: &Path, progress: &mut impl FnMut(f32)) -> Result<(), String> {
-    use std::io::Write;
-    let file = std::fs::File::create(to).map_err(|e| format!("Нет доступа к папке программы ({e}). Скачайте новую версию вручную"))?;
-    let mut file = std::io::BufWriter::new(file);
-    let mut hash = Sha256::new();
-    let mut got = 0u64;
-    let mut failed: Option<std::io::Error> = None;
     let rest = rel.url.strip_prefix("https://").unwrap_or("");
     let (host, path) = rest.split_once('/').ok_or("Неверный адрес файла")?;
-    let code = https_get(host, &format!("/{path}"), rel.size, |chunk, _| {
-        hash.update(chunk);
-        got += chunk.len() as u64;
-        if failed.is_none() {
-            failed = file.write_all(chunk).err();
+    let path = format!("/{path}");
+    download_parts(
+        rel,
+        to,
+        rel.size,
+        &mut |from, till, body| https_get(host, &path, till + 1 - from, Some((from, till)), |chunk, _| body(chunk)),
+        &mut |d| std::thread::sleep(d),
+        progress,
+    )
+}
+
+/// Скачать файл, продолжая с места обрыва. Если связь рвётся посреди файла, просим куски
+/// поменьше — такие, какие успевают дойти. Начатое остаётся на диске до следующей попытки.
+fn download_parts(rel: &Release, to: &Path, mut part: u64, fetch: &mut Fetch, wait: &mut dyn FnMut(Duration), progress: &mut impl FnMut(f32)) -> Result<(), String> {
+    use std::io::Write;
+    let mut hash = Sha256::new();
+    let mut got = 0u64;
+    if let Ok(begun) = std::fs::read(to) {
+        if (begun.len() as u64) < rel.size {
+            hash.update(&begun);
+            got = begun.len() as u64;
         }
-        progress(got as f32 / rel.size as f32);
-    })?;
-    if code != 200 {
-        return Err(format!("Файл обновления недоступен (ошибка {code})"));
     }
-    if let Some(e) = failed.or_else(|| file.flush().err()) {
-        return Err(format!("Не удалось записать файл: {e}"));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(got == 0)
+        .append(got > 0)
+        .open(to)
+        .map_err(|e| format!("Нет доступа к папке программы ({e}). Скачайте новую версию вручную"))?;
+    let mut empty = 0;
+    while got < rel.size {
+        let from = got;
+        let till = (from + part.max(MIN_PART)).min(rel.size) - 1;
+        let mut failed: Option<std::io::Error> = None;
+        let res = fetch(from, till, &mut |chunk| {
+            if failed.is_some() {
+                return;
+            }
+            match file.write_all(chunk) {
+                Ok(()) => {
+                    hash.update(chunk);
+                    got += chunk.len() as u64;
+                    progress(got as f32 / rel.size as f32);
+                }
+                Err(e) => failed = Some(e),
+            }
+        });
+        if let Some(e) = failed {
+            return Err(format!("Не удалось записать файл: {e}"));
+        }
+        match res {
+            Ok(200 | 206) if got == till + 1 => {
+                empty = 0;
+                part = part.saturating_mul(2).min(rel.size); // связь держится — можно просить больше
+                continue;
+            }
+            Ok(200 | 206) | Err(_) => {}
+            Ok(c @ (408 | 429 | 500..=599)) if empty + 1 >= EMPTY_TRIES => return Err(format!("Файл обновления недоступен (ошибка {c})")),
+            Ok(408 | 429 | 500..=599) => {}
+            Ok(c) => return Err(format!("Файл обновления недоступен (ошибка {c})")),
+        }
+        let came = got - from;
+        if came > 0 {
+            empty = 0;
+            part = came.max(MIN_PART); // столько связь выдерживает
+            continue;
+        }
+        empty += 1;
+        part = (part / 4).max(MIN_PART);
+        if empty >= EMPTY_TRIES {
+            let why = res.err().unwrap_or_else(|| "GitHub не прислал ни байта".into());
+            return Err(format!(
+                "Связь с GitHub обрывается: скачано {} из {} МБ. {why}. Нажмите «Повторить» — загрузка продолжится с этого места",
+                got / 1_000_000,
+                rel.size / 1_000_000
+            ));
+        }
+        wait(Duration::from_secs(1 << empty.min(4)));
     }
-    if got != rel.size {
-        return Err("Файл скачался не полностью — попробуйте ещё раз".into());
-    }
+    file.flush().map_err(|e| format!("Не удалось записать файл: {e}"))?;
+    drop(file);
     if format!("{:x}", hash.finalize()) != rel.sha256 {
-        return Err("Контрольная сумма файла не совпала — обновление не установлено".into());
+        let _ = std::fs::remove_file(to); // продолжать испорченный файл нельзя
+        return Err("Контрольная сумма файла не совпала — обновление не установлено. Попробуйте ещё раз".into());
     }
     Ok(())
 }
@@ -355,8 +423,9 @@ impl Drop for Handle {
 }
 
 /// GET по HTTPS (сертификаты и прокси — системные, перенаправления только на https).
-/// Больше `limit` байт не принимаем. Тело отдаётся по частям, лишь когда ответ — 200.
-fn https_get(host: &str, path: &str, limit: u64, mut body: impl FnMut(&[u8], u64)) -> Result<u32, String> {
+/// Больше `limit` байт не принимаем. Тело отдаётся по частям, лишь когда ответ — 200 или,
+/// если просили только часть файла (`range`, границы включительно), 206.
+fn https_get(host: &str, path: &str, limit: u64, range: Option<(u64, u64)>, mut body: impl FnMut(&[u8], u64)) -> Result<u32, String> {
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Networking::WinHttp::*;
     let net = |e: windows::core::Error| format!("Нет связи с GitHub (код {})", e.code().0 & 0xFFFF);
@@ -367,7 +436,8 @@ fn https_get(host: &str, path: &str, limit: u64, mut body: impl FnMut(&[u8], u64
         if session.0.is_null() {
             return Err(last());
         }
-        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000).map_err(net)?;
+        // часть файла можно попросить снова, поэтому застрявшую загрузку ждём недолго
+        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, if range.is_some() { 12_000 } else { 30_000 }).map_err(net)?;
         let conn = Handle(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0));
         if conn.0.is_null() {
             return Err(last());
@@ -375,6 +445,10 @@ fn https_get(host: &str, path: &str, limit: u64, mut body: impl FnMut(&[u8], u64
         let req = Handle(WinHttpOpenRequest(conn.0, w!("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
         if req.0.is_null() {
             return Err(last());
+        }
+        if let Some((from, till)) = range {
+            let h: Vec<u16> = format!("Range: bytes={from}-{till}").encode_utf16().collect();
+            WinHttpAddRequestHeaders(req.0, &h, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE).map_err(net)?;
         }
         WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(net)?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(net)?;
@@ -388,8 +462,10 @@ fn https_get(host: &str, path: &str, limit: u64, mut body: impl FnMut(&[u8], u64
             std::ptr::null_mut(),
         )
         .map_err(net)?;
-        if code != 200 {
-            return Ok(code);
+        // ответ 200 на просьбу о середине файла — это файл с начала, его дописывать нельзя
+        let whole = range.map_or(true, |(from, _)| from == 0);
+        if code != 206 && !(code == 200 && whole) {
+            return if code == 200 { Err("GitHub не умеет продолжать загрузку".into()) } else { Ok(code) };
         }
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
@@ -411,6 +487,90 @@ fn https_get(host: &str, path: &str, limit: u64, mut body: impl FnMut(&[u8], u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demo(data: &[u8]) -> Release {
+        Release {
+            version: "2.5.0".into(),
+            notes: String::new(),
+            page: String::new(),
+            url: String::new(),
+            size: data.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(data)),
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("lumacam-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// Связь, которая рвётся каждые 832 КБ, а порой не даёт и начать.
+    #[test]
+    fn download_survives_cuts() {
+        let data: Vec<u8> = (0..5_000_000u32).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let (rel, to) = (demo(&data), temp("cuts"));
+        let (mut n, mut waited) = (0, 0);
+        let mut fetch = |from: u64, till: u64, body: &mut dyn FnMut(&[u8])| {
+            n += 1;
+            if n % 4 == 0 {
+                return Err("обрыв".to_string());
+            }
+            let want = &data[from as usize..=till as usize];
+            let part = &want[..want.len().min(832 * 1024)];
+            part.chunks(50_000).for_each(|c| body(c));
+            if part.len() < want.len() { Err("обрыв".into()) } else { Ok(206) }
+        };
+        let mut last = 0.0;
+        download_parts(&rel, &to, rel.size, &mut fetch, &mut |_| waited += 1, &mut |p| { assert!(p >= last); last = p }).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), data);
+        assert!(waited > 0 && last == 1.0);
+        let _ = std::fs::remove_file(&to);
+    }
+
+    #[test]
+    fn download_resumes_after_giving_up() {
+        let data = vec![7u8; 900_000];
+        let (rel, to) = (demo(&data), temp("resume"));
+        let mut first = true;
+        let e = download_parts(&rel, &to, rel.size, &mut |from, _, body| {
+            if std::mem::take(&mut first) { body(&data[from as usize..300_000]) }
+            Err("нет связи".into())
+        }, &mut |_| {}, &mut |_| {}).unwrap_err();
+        assert!(e.contains("Повторить"), "{e}");
+        let mut starts = Vec::new();
+        download_parts(&rel, &to, rel.size, &mut |from, till, body| {
+            starts.push(from);
+            body(&data[from as usize..=till as usize]);
+            Ok(206)
+        }, &mut |_| {}, &mut |_| {}).unwrap();
+        assert_eq!(starts[0], 300_000);
+        assert_eq!(std::fs::read(&to).unwrap(), data);
+        // чужое начало файла не подойдёт по сумме: такой файл удаляется, а не ставится
+        std::fs::write(&to, [1u8; 1000]).unwrap();
+        assert!(download_parts(&rel, &to, rel.size, &mut |from, till, body| { body(&data[from as usize..=till as usize]); Ok(206) }, &mut |_| {}, &mut |_| {}).is_err());
+        assert!(!to.exists());
+    }
+
+    /// Нужен интернет: `cargo test --release -- --ignored real_github`
+    #[test]
+    #[ignore]
+    fn real_github_download_in_parts() {
+        let rel = latest().unwrap().unwrap();
+        let to = temp("real").with_extension("exe");
+        let (host, path) = rel.url.strip_prefix("https://").unwrap().split_once('/').unwrap();
+        let path = format!("/{path}");
+        let mut n = 0;
+        // больше 3 МБ за раз не отдаём, как при обрыве
+        download_parts(&rel, &to, rel.size, &mut |from, till, body| {
+            n += 1;
+            let till = till.min(from + 3_000_000);
+            https_get(host, &path, till + 1 - from, Some((from, till)), |c, _| body(c))
+        }, &mut |_| {}, &mut |_| {}).unwrap();
+        println!("запросов: {n}");
+        check_runs(&to, &rel.version).unwrap();
+        let _ = std::fs::remove_file(&to);
+    }
 
     #[test]
     fn versions_compare_as_numbers() {
